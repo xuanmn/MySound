@@ -15,6 +15,7 @@ public struct ParameterDoc: Codable, Sendable, Equatable {
 public struct AudioApiEntity: Codable, Sendable, Equatable {
     public enum SymbolKind: String, Codable, Sendable {
         case function
+        case classType
         case spiClass
         case halProperty
         case constant

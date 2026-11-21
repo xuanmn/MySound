@@ -16,8 +16,8 @@ public struct SafetyRegistry: Sendable {
                 "Dictionary(",
                 "Data(",
                 "Set(",
-                "append(",
-                "insert("
+                ".append(",
+                ".insert("
             ],
             explanation: "Dynamic memory allocation causes non-deterministic thread latency due to kernel heap locks, leading directly to buffer under-runs (audio pops, clicks, or dropouts).",
             remedy: "Pre-allocate all buffers, arrays, and structs during setup before starting the audio IO proc. Use fixed-size stack buffers or pre-sized memory pools."
@@ -29,31 +29,52 @@ public struct SafetyRegistry: Sendable {
             severity: .error,
             patterns: [
                 "Task {",
+                "Task{",
+                "Task(",
                 "Task.detached",
                 "await ",
                 "async ",
                 "@MainActor"
             ],
-            explanation: "The real-time audio thread must run synchronously with bounded latency. Yielding control via async/await or dispatching Swift Tasks causes thread hops onto cooperative thread pools, violating real-time audio deadlines.",
-            remedy: "Keep audio callbacks purely synchronous. Communicate with async actors or UI layers using lock-free single-producer single-consumer (SPSC) ring buffers or atomic flags."
+            explanation: "The real-time audio thread must run synchronously with bounded latency. Yielding control via async/await or spawning Swift Tasks allocates and hops onto cooperative thread pools, violating real-time audio deadlines.",
+            remedy: "Keep audio callbacks purely synchronous. Communicate with async actors or UI layers using relaxed atomics or lock-free single-producer single-consumer (SPSC) ring buffers."
         ),
 
         SafetyRule(
             id: "blocking_locks",
-            name: "Coarse / Blocking Mutex Synchronization",
+            name: "Blocking Mutex / Queue Synchronization",
             severity: .error,
             patterns: [
                 "DispatchQueue.main.sync",
-                "DispatchQueue.global().sync",
+                "DispatchQueue.main.async",
+                "DispatchQueue.global",
                 ".sync {",
+                ".sync(",
                 "pthread_mutex_lock",
                 "NSLock",
                 "NSRecursiveLock",
+                "os_unfair_lock_lock",
+                "OSAllocatedUnfairLock",
                 "semaphore.wait",
                 "DispatchSemaphore"
             ],
-            explanation: "Blocking locks or synchronization with other dispatch queues causes priority inversion. If the audio thread blocks waiting on a low-priority UI queue, the system audio buffer window expires.",
-            remedy: "Use atomic variables (ManagedAtomic), lockless ring buffers, or microsecond os_unfair_lock exclusively for scalar lookups."
+            explanation: "Acquiring mutexes, unfair locks, or dispatching onto GCD queues inside a real-time IO callback can allocate or trigger priority inversion, stalling the audio thread past its buffer deadline.",
+            remedy: "Use relaxed C11/Clang atomics (`TapControl`) or lock-free ring buffers inside the audio IO callback. Reserve `OSAllocatedUnfairLock` for non-real-time state shared across UI and helper threads."
+        ),
+
+        SafetyRule(
+            id: "rt_logging_io",
+            name: "Logging or I/O in Real-Time Callback",
+            severity: .error,
+            patterns: [
+                "print(",
+                "debugPrint(",
+                "NSLog(",
+                "os_log(",
+                "Logger("
+            ],
+            explanation: "Logging APIs format strings on the heap, acquire internal locks, and perform kernel/IPC I/O, causing severe real-time audio dropouts.",
+            remedy: "Never log directly inside an audio IO callback. Record counters or timestamps atomically and inspect/log them from a non-real-time thread."
         ),
 
         SafetyRule(
@@ -68,7 +89,7 @@ public struct SafetyRegistry: Sendable {
                 "NotificationCenter.default"
             ],
             explanation: "Dynamic Objective-C messaging involves method cache misses, class table locks, and ARC retain/release runtime overhead that can introduce unbounded jitter.",
-            remedy: "Use pure Swift structs or static C-function pointers inside the audio callback loop."
+            remedy: "Use pure Swift value structs, C atomics, or static C-function pointers inside the audio callback loop."
         )
     ]
 }

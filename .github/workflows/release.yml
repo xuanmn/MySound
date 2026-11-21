@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: "Release tag (e.g. v1.5.2). Leave empty to use version.json."
+        description: "Release tag (e.g. v2.0.1). Leave empty to use version.json."
         required: false
         type: string
 
@@ -27,39 +27,60 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Select Xcode
+      - name: Resolve Release Tag & Guard Existing Releases
+        id: release_info
+        env:
+          INPUT_TAG: ${{ inputs.version_tag || github.event.inputs.version_tag }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          XCODE_PATH=$(ls -d /Applications/Xcode_16*.app /Applications/Xcode_15*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            VER=$(plutil -extract version raw version.json)
+            TAG="v${VER}"
+          fi
+          if [ "$EVENT_NAME" = "push" ] && git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists; skipping automatic release to avoid overwriting existing release assets."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Select Xcode
+        if: steps.release_info.outputs.should_release == 'true'
+        run: |
+          XCODE_PATH=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
           if [ -n "$XCODE_PATH" ]; then
             sudo xcode-select -s "$XCODE_PATH"
             echo "Selected: $XCODE_PATH"
           fi
           xcodebuild -version
 
-      - name: Make build script executable
-        run: chmod +x build.sh
+      - name: Make build scripts executable
+        if: steps.release_info.outputs.should_release == 'true'
+        run: chmod +x build.sh Tools/coreaudio-mcp/build.sh Tools/coreaudio-mcp/test.sh
 
       - name: Build and Package MySound
+        if: steps.release_info.outputs.should_release == 'true'
         run: ./build.sh
 
-      - name: Resolve Release Tag & Notes
-        id: release_info
-        env:
-          INPUT_TAG: ${{ inputs.version_tag || github.event.inputs.version_tag }}
-          REF_NAME: ${{ github.ref_name }}
-          REF: ${{ github.ref }}
+      - name: Build and Smoke-Test CoreAudio MCP Server
+        if: steps.release_info.outputs.should_release == 'true'
+        run: ./Tools/coreaudio-mcp/test.sh
+
+      - name: Verify release artifacts, signature & entitlements
+        if: steps.release_info.outputs.should_release == 'true'
         run: |
-          if [ -n "$INPUT_TAG" ]; then
-            TAG="$INPUT_TAG"
-          elif [ -n "$REF_NAME" ] && [[ "$REF" == refs/tags/* ]]; then
-            TAG="$REF_NAME"
-          else
-            VER=$(grep '"version"' version.json | head -1 | sed 's/.*: *"\(.*\)".*/\1/')
-            TAG="v${VER}"
-          fi
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          test -f build/MySound.app/Contents/MacOS/MySound
+          test -f build/MySound.dmg
+          test -f build/MySound.zip
+          lipo -info build/MySound.app/Contents/MacOS/MySound
+          codesign --verify --deep --strict build/MySound.app
+          codesign -d --entitlements - --xml build/MySound.app | grep -q "com.apple.security.system-audio-capture"
 
       - name: Create GitHub Release and Upload Assets
+        if: steps.release_info.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.release_info.outputs.tag }}

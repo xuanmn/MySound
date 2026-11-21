@@ -127,11 +127,32 @@ public struct JsonRpcResponse: Codable, Sendable {
     public let result: AnyCodable?
     public let error: JsonRpcError?
 
+    private enum CodingKeys: String, CodingKey {
+        case jsonrpc
+        case id
+        case result
+        case error
+    }
+
     public init(jsonrpc: String = "2.0", id: JsonRpcId?, result: AnyCodable? = nil, error: JsonRpcError? = nil) {
         self.jsonrpc = jsonrpc
         self.id = id
         self.result = result
         self.error = error
+    }
+
+    /// Custom encoder ensures `"id": null` is always serialized per JSON-RPC 2.0 §5
+    /// (Swift's synthesized `Encodable` omits nil optionals).
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(jsonrpc, forKey: .jsonrpc)
+        if let id = id {
+            try container.encode(id, forKey: .id)
+        } else {
+            try container.encodeNil(forKey: .id)
+        }
+        try container.encodeIfPresent(result, forKey: .result)
+        try container.encodeIfPresent(error, forKey: .error)
     }
 }
 

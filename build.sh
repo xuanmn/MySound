@@ -28,7 +28,10 @@ if [ -f "Tools/test_runner.swift" ]; then
     echo "Running unit tests..."
     # -Onone keeps assert() active; -O would strip every assertion and the tests could never fail.
     swiftc -Onone -swift-version 6 -strict-concurrency=complete "${SDK_FLAGS[@]}" \
+        -import-objc-header Sources/RTAtomics.h \
         -o "${BUILD_DIR}/test_runner" \
+        Sources/AppLogger.swift \
+        Sources/AudioDSP.swift \
         Sources/VolumeStore.swift \
         Sources/AudioOutputDevice.swift \
         Sources/UpdateManager.swift \
@@ -39,9 +42,11 @@ fi
 
 echo "Compiling Swift files (Apple Silicon arm64 with WMO, Swift 6 strict concurrency & M1 CPU tuning)..."
 swiftc -O -whole-module-optimization -swift-version 6 -strict-concurrency=complete -target-cpu apple-m1 "${SDK_FLAGS[@]}" \
+    -import-objc-header Sources/RTAtomics.h \
     -o "${MACOS_DIR}/${APP_NAME}" \
     Sources/App.swift \
     Sources/AppLogger.swift \
+    Sources/AudioDSP.swift \
     Sources/VolumeStore.swift \
     Sources/AudioOutputDevice.swift \
     Sources/VolumeControlView.swift \
@@ -53,9 +58,9 @@ swiftc -O -whole-module-optimization -swift-version 6 -strict-concurrency=comple
 
 echo "Creating Info.plist..."
 
-# Read version dynamically from version.json using sed (no python3 dependency)
+# Read version dynamically from version.json using native macOS plutil (handles compact & multi-line JSON)
 if [ -f "version.json" ]; then
-    APP_VERSION=$(grep '"version"' version.json | head -1 | sed 's/.*: *"\(.*\)".*/\1/' 2>/dev/null || echo "1.0.0")
+    APP_VERSION=$(plutil -extract version raw version.json 2>/dev/null || echo "1.0.0")
 else
     APP_VERSION="1.0.0"
 fi

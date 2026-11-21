@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import ServiceManagement
 import CoreAudio
+import AudioToolbox
 
 // =============================================================================
 // MARK: - Notifications
@@ -54,12 +55,9 @@ class AppManager: ObservableObject {
     nonisolated(unsafe) private var visibleTimer: Timer?
 
     init() {
-        // Defer initial app discovery to an async task on the main actor to avoid
-        // blocking UI rendering during initial application launch.
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.apps = Self.getRunningApps(existingApps: [])
-        }
+        // Trigger immediate background app discovery & persistent-volume tap restoration
+        // without blocking @MainActor during launch.
+        scheduleAppsUpdate(immediate: true)
 
         // Listen for application lifecycle events from NSWorkspace
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -87,7 +85,7 @@ class AppManager: ObservableObject {
         visibleTimer?.invalidate()
         visibleTimer = nil
         if visible {
-            updateApps()
+            scheduleAppsUpdate(immediate: true)
             let t = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.updateApps()
@@ -103,22 +101,31 @@ class AppManager: ObservableObject {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
-    // Debounce work item to prevent overlapping background queries
+    // Debounce work item & monotonic generation counter to discard stale background completions
     private var pendingUpdate: DispatchWorkItem?
+    private var updateGeneration: UInt64 = 0
 
     /// Refreshes the list of active audio-producing applications on a background queue.
     @objc func updateApps(notification: Notification? = nil) {
         if let terminatedApp = notification?.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
            notification?.name == NSWorkspace.didTerminateApplicationNotification {
-            VolumeStore.shared.remove(terminatedApp.processIdentifier)
+            let pid = terminatedApp.processIdentifier
+            AudioTapManager.shared.removeTap(for: pid, keepVolume: false)
+            VolumeStore.shared.remove(pid)
         }
+        scheduleAppsUpdate(immediate: false)
+    }
+
+    private func scheduleAppsUpdate(immediate: Bool) {
         pendingUpdate?.cancel()
+        updateGeneration &+= 1
+        let generation = updateGeneration
         let existingApps = self.apps
 
         let workItem = DispatchWorkItem { [weak self] in
             let newApps = Self.getRunningApps(existingApps: existingApps)
             DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
+                guard let self = self, self.updateGeneration == generation else { return }
                 // Reconcile against the latest main-thread volumes so concurrent slider edits are never overwritten
                 let latestVolumes = Dictionary(self.apps.map { ($0.pid, $0.volume) }, uniquingKeysWith: { a, _ in a })
                 let reconciledApps = newApps.map { app -> AppVolume in
@@ -154,8 +161,12 @@ class AppManager: ObservableObject {
             }
         }
         pendingUpdate = workItem
-        // 50ms debounce prevents storm of updates if multiple HAL processes notify simultaneously
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.05, execute: workItem)
+        if immediate {
+            DispatchQueue.global(qos: .utility).async(execute: workItem)
+        } else {
+            // 50ms debounce prevents storm of updates if multiple HAL processes notify simultaneously
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.05, execute: workItem)
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -263,12 +274,14 @@ final class SettingsMenuCoordinator: NSObject {
 struct VolumeControlView: View {
     @State private var masterVolume: Double = 0.5
     @State private var previousMasterVolume: Double = 0.5
+    @State private var isMasterMuted: Bool = false
+    @State private var isMasterVolumeSupported: Bool = true
+    @State private var isMasterMuteSupported: Bool = true
+    @State private var isDraggingMasterSlider: Bool = false
     @State private var isLaunchAtLogin: Bool = false
     @State private var isQuitHovered: Bool = false
     @State private var isGearHovered: Bool = false
     @State private var isMasterMuteHovered: Bool = false
-    @State private var hasPermission: Bool = true
-    @State private var permissionCheckTimer: Timer?
     @State private var isPopoverVisible: Bool = false
 
     // CoreAudio property listener blocks & addresses for real-time master volume sync
@@ -283,6 +296,75 @@ struct VolumeControlView: View {
     @EnvironmentObject private var appManager: AppManager
     @EnvironmentObject private var tapManager: AudioTapManager
     @EnvironmentObject private var updateManager: UpdateManager
+
+    /// Applies an authoritative hardware state snapshot directly to UI state without
+    /// triggering user-initiated HAL writes or unmuting a muted device.
+    private func syncMasterStateFromSystem(_ state: SystemVolumeState) {
+        isMasterVolumeSupported = state.isVolumeSupported
+        isMasterMuteSupported = state.isMuteSupported
+        isMasterMuted = state.isMuted
+        if state.isVolumeSupported && !isDraggingMasterSlider {
+            let newVol = Double(state.volume)
+            if abs(newVol - masterVolume) > 0.005 || (newVol <= 0.001) != (masterVolume <= 0.001) {
+                masterVolume = newVol
+            }
+            if !state.isMuted && newVol > 0.001 {
+                previousMasterVolume = newVol
+            }
+        }
+    }
+
+    /// Handles user-initiated master volume changes (slider drag, scroll, typed input, double-click, VoiceOver).
+    private func applyUserMasterVolume(_ newValue: Double) {
+        guard isMasterVolumeSupported else { return }
+        let clamped = max(0.0, min(1.0, newValue))
+        masterVolume = clamped
+        if !isDraggingMasterSlider && clamped > 0.001 {
+            previousMasterVolume = clamped
+        }
+        if clamped > 0.001 && isMasterMuted {
+            isMasterMuted = false
+        } else if clamped <= 0.001 {
+            isMasterMuted = true
+        }
+        tapManager.setSystemVolumeScalar(Float(clamped))
+    }
+
+    /// Binding used by interactive master volume controls so only user edits write to CoreAudio.
+    private var userMasterVolumeBinding: Binding<Double> {
+        Binding(
+            get: { masterVolume },
+            set: { applyUserMasterVolume($0) }
+        )
+    }
+
+    /// Toggles system master mute without zeroing the underlying hardware volume scalar.
+    private func toggleMasterMute() {
+        guard isMasterVolumeSupported || isMasterMuteSupported else { return }
+        if isMasterMuted {
+            if isMasterVolumeSupported && masterVolume <= 0.001 {
+                let restored = previousMasterVolume > 0.001 ? previousMasterVolume : 0.5
+                isMasterMuted = false
+                masterVolume = restored
+                tapManager.setSystemVolumeScalar(Float(restored))
+                tapManager.setSystemMute(false)
+            } else {
+                isMasterMuted = false
+                tapManager.setSystemMute(false)
+            }
+        } else {
+            if masterVolume > 0.001 {
+                previousMasterVolume = masterVolume
+            }
+            isMasterMuted = true
+            if isMasterMuteSupported {
+                tapManager.setSystemMute(true)
+            } else if isMasterVolumeSupported {
+                masterVolume = 0
+                tapManager.setSystemVolumeScalar(0)
+            }
+        }
+    }
 
     /// Returns `true` if all active applications are currently muted.
     private var isAllMuted: Bool {
@@ -407,57 +489,90 @@ struct VolumeControlView: View {
                 // Master Volume Slider Row: [Speaker Mute Button] [Slider] [Percentage]
                 HStack(spacing: 8) {
                     // Master Speaker Mute Button
-                    Button(action: {
-                        if masterVolume > 0.001 {
-                            masterVolume = 0
-                        } else {
-                            masterVolume = previousMasterVolume > 0.001 ? previousMasterVolume : 0.5
-                        }
-                    }) {
-                        Image(systemName: masterVolume <= 0.001 ? "speaker.slash.fill" : "speaker.wave.3.fill")
-                            .foregroundColor(masterVolume <= 0.001 ? .red : (isMasterMuteHovered ? .primary : .secondary))
+                    Button(action: toggleMasterMute) {
+                        Image(systemName: isMasterMuted ? "speaker.slash.fill" : "speaker.wave.3.fill")
+                            .foregroundColor(
+                                (!isMasterVolumeSupported && !isMasterMuteSupported)
+                                    ? .secondary.opacity(0.4)
+                                    : (isMasterMuted ? .red : (isMasterMuteHovered ? .primary : .secondary))
+                            )
                             .font(.system(size: 12))
                             .frame(width: 18, height: 18)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(!isMasterVolumeSupported && !isMasterMuteSupported)
                     .onHover { hovering in
                         withAnimation(.easeInOut(duration: 0.12)) {
                             isMasterMuteHovered = hovering
                         }
                     }
-                    .accessibilityLabel(masterVolume <= 0.001 ? "Unmute system master volume" : "Mute system master volume")
+                    .accessibilityLabel(isMasterMuted ? "Unmute system master volume" : "Mute system master volume")
 
                     // Custom Master Volume Slider
-                    BoxySlider(value: $masterVolume, tint: .blue)
-                        .accessibilityLabel("System Master Volume")
-                        .accessibilityValue("\(Int(masterVolume * 100)) percent")
-                        .accessibilityAdjustableAction { direction in
-                            switch direction {
-                            case .increment:
-                                masterVolume = min(masterVolume + 0.05, 1.0)
-                            case .decrement:
-                                masterVolume = max(masterVolume - 0.05, 0.0)
-                            @unknown default:
-                                break
+                    BoxySlider(
+                        value: userMasterVolumeBinding,
+                        tint: !isMasterVolumeSupported ? Color.gray.opacity(0.25) : (isMasterMuted ? Color.gray.opacity(0.35) : .blue),
+                        onEditingChanged: { editing in
+                            if editing {
+                                isDraggingMasterSlider = true
+                                if masterVolume > 0.001 {
+                                    previousMasterVolume = masterVolume
+                                }
+                            } else {
+                                isDraggingMasterSlider = false
+                                if masterVolume > 0.001 {
+                                    previousMasterVolume = masterVolume
+                                }
                             }
                         }
-                        // Double-click to set master volume to 100%
-                        .onTapGesture(count: 2) {
-                            masterVolume = 1.0
-                        }
-
-                    // Editable percentage readout (click-to-type & hover scroll)
-                    EditableVolumeText(
-                        volume: $masterVolume,
-                        isMuted: masterVolume <= 0.001
                     )
-                }
-                .onChange(of: masterVolume) { _, newValue in
-                    if newValue > 0.001 {
-                        previousMasterVolume = newValue
+                    .disabled(!isMasterVolumeSupported)
+                    .opacity(isMasterVolumeSupported ? 1.0 : 0.45)
+                    .accessibilityLabel("System Master Volume")
+                    .accessibilityValue(isMasterVolumeSupported ? "\(Int(masterVolume * 100)) percent" : "Fixed output volume")
+                    .accessibilityAdjustableAction { direction in
+                        guard isMasterVolumeSupported else { return }
+                        switch direction {
+                        case .increment:
+                            applyUserMasterVolume(min(masterVolume + 0.05, 1.0))
+                        case .decrement:
+                            applyUserMasterVolume(max(masterVolume - 0.05, 0.0))
+                        @unknown default:
+                            break
+                        }
                     }
-                    tapManager.setSystemVolume(Float(newValue))
+                    // Double-click to set master volume to 100%
+                    .onTapGesture(count: 2) {
+                        applyUserMasterVolume(1.0)
+                    }
+
+                    // Editable percentage readout (or Fixed label when hardware volume is unsupported)
+                    if isMasterVolumeSupported {
+                        EditableVolumeText(
+                            volume: userMasterVolumeBinding,
+                            isMuted: isMasterMuted,
+                            onScrollStateChanged: { scrolling in
+                                if scrolling {
+                                    isDraggingMasterSlider = true
+                                    if masterVolume > 0.001 {
+                                        previousMasterVolume = masterVolume
+                                    }
+                                } else {
+                                    isDraggingMasterSlider = false
+                                    if masterVolume > 0.001 {
+                                        previousMasterVolume = masterVolume
+                                    }
+                                }
+                            }
+                        )
+                    } else {
+                        Text("Fixed")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(.secondary.opacity(0.6))
+                            .frame(width: 36, height: 20, alignment: .trailing)
+                            .help("Hardware volume control is not supported by this output device")
+                    }
                 }
                 .padding(.horizontal, 6)
                 .frame(maxWidth: .infinity)
@@ -468,10 +583,7 @@ struct VolumeControlView: View {
             .background(Color(NSColor.controlBackgroundColor).opacity(0.35))
             .onAppear {
                 isPopoverVisible = true
-                masterVolume = Double(tapManager.getSystemVolume())
-                if masterVolume > 0.001 {
-                    previousMasterVolume = masterVolume
-                }
+                syncMasterStateFromSystem(tapManager.getSystemVolumeState())
 
                 // Set up event-driven CoreAudio property listeners for master volume
                 setupVolumeListeners()
@@ -492,7 +604,7 @@ struct VolumeControlView: View {
             // -----------------------------------------------------------------
             // MARK: Permission Guidance Banner
             // -----------------------------------------------------------------
-            if !hasPermission {
+            if tapManager.isPermissionDenied {
                 VStack(spacing: 8) {
                     HStack(spacing: 8) {
                         Image(systemName: "lock.shield.fill")
@@ -509,23 +621,39 @@ struct VolumeControlView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    Button(action: {
-                        AudioTapManager.openSystemAudioPermissionSettings()
-                    }) {
-                        HStack(spacing: 4) {
-                            Text("Open System Settings")
+                    HStack(spacing: 8) {
+                        Button(action: {
+                            AudioTapManager.openSystemAudioPermissionSettings()
+                        }) {
+                            HStack(spacing: 4) {
+                                Text("Open System Settings")
+                                    .font(.caption)
+                                    .fontWeight(.medium)
+                                Image(systemName: "arrow.up.forward.app")
+                                    .font(.caption2)
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.blue)
+                            .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button(action: {
+                            tapManager.retryPermissionCheck()
+                        }) {
+                            Text("Check Again")
                                 .font(.caption)
                                 .fontWeight(.medium)
-                            Image(systemName: "arrow.up.forward.app")
-                                .font(.caption2)
+                                .foregroundColor(.primary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.1))
+                                .cornerRadius(6)
                         }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.blue)
-                        .cornerRadius(6)
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(10)
                 .background(Color.orange.opacity(0.12))
@@ -585,29 +713,14 @@ struct VolumeControlView: View {
             .frame(width: 330)
             .animation(.easeInOut(duration: 0.2), value: appManager.apps.map { $0.pid })
             .onAppear {
-                hasPermission = AudioTapManager.hasAudioCapturePermission()
+                if tapManager.isPermissionDenied {
+                    tapManager.retryPermissionCheck()
+                }
                 // Starts the live refresh timer and kicks off an immediate background app query
                 appManager.setPopoverVisible(true)
-
-                // Re-check permissions every 3 seconds only if permission is missing
-                permissionCheckTimer?.invalidate()
-                if !hasPermission {
-                    permissionCheckTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { _ in
-                        Task { @MainActor in
-                            let granted = AudioTapManager.hasAudioCapturePermission()
-                            hasPermission = granted
-                            if granted {
-                                permissionCheckTimer?.invalidate()
-                                permissionCheckTimer = nil
-                            }
-                        }
-                    }
-                }
             }
             .onDisappear {
                 appManager.setPopoverVisible(false)
-                permissionCheckTimer?.invalidate()
-                permissionCheckTimer = nil
             }
             // Note: taps are not torn down when an app drops off the list (e.g. paused).
             // AudioTapManager's cleanup timer removes them on quit or after a long idle period,
@@ -697,10 +810,8 @@ struct VolumeControlView: View {
         .preferredColorScheme(.dark)
         // Observe system volume change notifications posted from CoreAudio property listeners
         .onReceive(NotificationCenter.default.publisher(for: .mySoundSystemVolumeChanged)) { notification in
-            if let volume = notification.userInfo?["volume"] as? Double {
-                if (volume <= 0.001) != (masterVolume <= 0.001) || abs(volume - masterVolume) > 0.005 {
-                    masterVolume = volume
-                }
+            if let state = notification.userInfo?["state"] as? SystemVolumeState {
+                syncMasterStateFromSystem(state)
             }
         }
         // Re-register volume listeners when the default output device changes while popover is open
@@ -708,7 +819,7 @@ struct VolumeControlView: View {
             if isPopoverVisible {
                 setupVolumeListeners()
             }
-            masterVolume = Double(tapManager.getSystemVolume())
+            syncMasterStateFromSystem(tapManager.getSystemVolumeState())
         }
     }
 
@@ -717,15 +828,20 @@ struct VolumeControlView: View {
     private var appRows: some View {
         VStack(spacing: 3) {
             ForEach($appManager.apps) { $app in
-                AppVolumeRow(app: $app) { newVolume in
-                    tapManager.setVolume(for: app.pid, volume: newVolume)
-                    if newVolume > 0.001 {
-                        tapManager.volumeStore.setPreMuteVolume(app.pid, Double(newVolume))
-                        if let bundleID = app.bundleIdentifier {
-                            tapManager.volumeStore.setPersistentVolume(for: bundleID, volume: Double(newVolume))
+                AppVolumeRow(
+                    app: $app,
+                    onVolumeChange: { newVolume in
+                        tapManager.setVolume(for: app.pid, volume: newVolume)
+                    },
+                    onVolumeCommit: { finalVolume in
+                        if finalVolume > 0.001 {
+                            tapManager.volumeStore.setPreMuteVolume(app.pid, Double(finalVolume))
+                            if let bundleID = app.bundleIdentifier {
+                                tapManager.volumeStore.setPersistentVolume(for: bundleID, volume: Double(finalVolume))
+                            }
                         }
                     }
-                }
+                )
             }
         }
         .padding(.horizontal, 4)
@@ -812,7 +928,7 @@ struct VolumeControlView: View {
             keyEquivalent: ""
         )
         permItem.target = coordinator
-        permItem.image = hasPermission
+        permItem.image = !tapManager.isPermissionDenied
             ? makeStatusDot(color: .systemGreen)
             : makeStatusDot(color: .systemOrange)
         menu.addItem(permItem)
@@ -871,27 +987,32 @@ struct VolumeControlView: View {
         // Store the device ID so removeVolumeListeners() targets the correct device
         listenedDeviceID = defaultOutputDeviceID
 
-        // Volume and mute changes both just re-read the effective system volume
+        // Volume and mute changes re-read the full independent hardware state snapshot
         let block: AudioObjectPropertyListenerBlock = { [weak tapManager] _, _ in
             guard let tapManager = tapManager else { return }
             Task { @MainActor in
-                let current = Double(tapManager.getSystemVolume())
-                NotificationCenter.default.post(name: .mySoundSystemVolumeChanged, object: nil, userInfo: ["volume": current])
+                let state = tapManager.getSystemVolumeState()
+                NotificationCenter.default.post(name: .mySoundSystemVolumeChanged, object: nil, userInfo: ["state": state])
             }
         }
 
-        // Volume property listener
+        // Volume property listener: prefer VirtualMainVolume, else VolumeScalar (main or channel 1)
         var volAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyVolumeScalar,
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
             mScope: kAudioDevicePropertyScopeOutput,
             mElement: kAudioObjectPropertyElementMain
         )
         if !AudioObjectHasProperty(defaultOutputDeviceID, &volAddr) {
-            volAddr.mElement = 1
+            volAddr.mSelector = kAudioDevicePropertyVolumeScalar
+            if !AudioObjectHasProperty(defaultOutputDeviceID, &volAddr) {
+                volAddr.mElement = 1
+            }
         }
-        AudioObjectAddPropertyListenerBlock(defaultOutputDeviceID, &volAddr, DispatchQueue.main, block)
-        volumeListenerAddress = volAddr
-        volumeListenerBlock = block
+        if AudioObjectHasProperty(defaultOutputDeviceID, &volAddr),
+           AudioObjectAddPropertyListenerBlock(defaultOutputDeviceID, &volAddr, DispatchQueue.main, block) == noErr {
+            volumeListenerAddress = volAddr
+            volumeListenerBlock = block
+        }
 
         // Mute property listener
         var muteAddr = AudioObjectPropertyAddress(
@@ -902,9 +1023,11 @@ struct VolumeControlView: View {
         if !AudioObjectHasProperty(defaultOutputDeviceID, &muteAddr) {
             muteAddr.mElement = 1
         }
-        AudioObjectAddPropertyListenerBlock(defaultOutputDeviceID, &muteAddr, DispatchQueue.main, block)
-        muteListenerAddress = muteAddr
-        muteListenerBlock = block
+        if AudioObjectHasProperty(defaultOutputDeviceID, &muteAddr),
+           AudioObjectAddPropertyListenerBlock(defaultOutputDeviceID, &muteAddr, DispatchQueue.main, block) == noErr {
+            muteListenerAddress = muteAddr
+            muteListenerBlock = block
+        }
     }
 
     /// Unregisters CoreAudio volume and mute property listeners from the device they were registered on.
@@ -1038,9 +1161,29 @@ struct OutputDeviceChip: View {
 struct AppVolumeRow: View {
     @Binding var app: AppVolume
     var onVolumeChange: (Float) -> Void
+    var onVolumeCommit: (Float) -> Void
     @EnvironmentObject private var appManager: AppManager
     @State private var previousVolume: Double = 0.5
     @State private var isHovered: Bool = false
+    @State private var isScrubbing: Bool = false
+
+    private func handleScrubStateChange(_ scrubbing: Bool) {
+        if scrubbing {
+            if !isScrubbing {
+                isScrubbing = true
+                if app.volume > 0.001 {
+                    previousVolume = app.volume
+                    VolumeStore.shared.setPreMuteVolume(app.pid, app.volume)
+                }
+            }
+        } else if isScrubbing {
+            isScrubbing = false
+            if app.volume > 0.001 {
+                previousVolume = app.volume
+                onVolumeCommit(Float(app.volume))
+            }
+        }
+    }
 
     var body: some View {
         Group {
@@ -1106,7 +1249,11 @@ struct AppVolumeRow: View {
                 .accessibilityLabel(app.volume <= 0.001 ? "Unmute \(app.name)" : "Mute \(app.name)")
 
                 // Custom Application Volume Slider with Dynamic Accent Tint
-                BoxySlider(value: $app.volume, tint: sliderTint)
+                BoxySlider(
+                    value: $app.volume,
+                    tint: sliderTint,
+                    onEditingChanged: handleScrubStateChange
+                )
                     .accessibilityLabel("\(app.name) volume")
                     .accessibilityValue("\(Int(app.volume * 100)) percent")
                     .accessibilityAdjustableAction { direction in
@@ -1128,14 +1275,16 @@ struct AppVolumeRow: View {
                 // Editable percentage readout (click-to-type & hover scroll)
                 EditableVolumeText(
                     volume: $app.volume,
-                    isMuted: app.volume <= 0.001
+                    isMuted: app.volume <= 0.001,
+                    onScrollStateChanged: handleScrubStateChange
                 )
             }
             .onChange(of: app.volume) { _, newValue in
-                if newValue > 0.001 {
-                    previousVolume = newValue
-                }
                 onVolumeChange(Float(newValue))
+                if !isScrubbing && newValue > 0.001 {
+                    previousVolume = newValue
+                    onVolumeCommit(Float(newValue))
+                }
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
@@ -1217,10 +1366,12 @@ struct ScrollWheelListener: NSViewRepresentable {
 struct EditableVolumeText: View {
     @Binding var volume: Double
     var isMuted: Bool = false
+    var onScrollStateChanged: ((Bool) -> Void)? = nil
 
     @State private var isHovered: Bool = false
     @State private var isEditing: Bool = false
     @State private var textInput: String = ""
+    @State private var scrollSettleWorkItem: DispatchWorkItem?
     @FocusState private var isFocused: Bool
 
     var body: some View {
@@ -1279,7 +1430,17 @@ struct EditableVolumeText: View {
                 .overlay(
                     ScrollWheelListener(
                         onScroll: { change in
+                            if scrollSettleWorkItem == nil {
+                                onScrollStateChanged?(true)
+                            }
+                            scrollSettleWorkItem?.cancel()
                             volume = min(1.0, max(0.0, volume + change))
+                            let settle = DispatchWorkItem {
+                                scrollSettleWorkItem = nil
+                                onScrollStateChanged?(false)
+                            }
+                            scrollSettleWorkItem = settle
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: settle)
                         },
                         onClick: {
                             startEditing()
@@ -1298,6 +1459,13 @@ struct EditableVolumeText: View {
         .onChange(of: isFocused) { _, focused in
             if !focused && isEditing {
                 commitEdit()
+            }
+        }
+        .onDisappear {
+            if scrollSettleWorkItem != nil {
+                scrollSettleWorkItem?.cancel()
+                scrollSettleWorkItem = nil
+                onScrollStateChanged?(false)
             }
         }
     }
@@ -1337,6 +1505,7 @@ struct EditableVolumeText: View {
 struct BoxySlider: View {
     @Binding var value: Double
     var tint: Color = .blue
+    var onEditingChanged: ((Bool) -> Void)? = nil
 
     @State private var isHovered: Bool = false
     @State private var isDragging: Bool = false
@@ -1387,7 +1556,10 @@ struct BoxySlider: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { gesture in
-                        isDragging = true
+                        if !isDragging {
+                            isDragging = true
+                            onEditingChanged?(true)
+                        }
                         let locationX = gesture.location.x - (thumbSize / 2)
                         var newPercent = max(0, min(1, Double(locationX / usableWidth)))
                         // Snap to clean 0% or 100% near edges
@@ -1399,7 +1571,10 @@ struct BoxySlider: View {
                         value = newPercent
                     }
                     .onEnded { _ in
-                        isDragging = false
+                        if isDragging {
+                            isDragging = false
+                            onEditingChanged?(false)
+                        }
                     }
             )
         }

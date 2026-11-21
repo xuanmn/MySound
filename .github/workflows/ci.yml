@@ -25,7 +25,7 @@ jobs:
 
       - name: Select Xcode
         run: |
-          XCODE_PATH=$(ls -d /Applications/Xcode_16*.app /Applications/Xcode_15*.app 2>/dev/null | sort -V | tail -1)
+          XCODE_PATH=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
           if [ -n "$XCODE_PATH" ]; then
             sudo xcode-select -s "$XCODE_PATH"
             echo "Selected: $XCODE_PATH"
@@ -48,8 +48,9 @@ jobs:
           test -f build/MySound.zip
           echo "Architecture check:"
           lipo -info build/MySound.app/Contents/MacOS/MySound
-          echo "Entitlements check:"
-          codesign -d --entitlements :- build/MySound.app
+          echo "Signature & entitlements check:"
+          codesign --verify --deep --strict build/MySound.app
+          codesign -d --entitlements - --xml build/MySound.app
 
       - name: Upload Build Artifacts (Testing)
         uses: actions/upload-artifact@v7

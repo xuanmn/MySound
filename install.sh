@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # MySound 1-Line Installer Script for macOS
-set -eu
+set -euo pipefail
 
 echo "================================================="
 echo "🔊  MySound One-Line Installer"
@@ -17,21 +17,30 @@ fi
 APP_NAME="MySound"
 INSTALL_DIR="/Applications"
 APP_PATH="${INSTALL_DIR}/${APP_NAME}.app"
+STAGING_APP="${INSTALL_DIR}/.${APP_NAME}.app.staging.$$"
+BACKUP_APP="${INSTALL_DIR}/.${APP_NAME}.app.backup.$$"
 REPO="xuanmn/MySound"
+
+if [ ! -w "$INSTALL_DIR" ]; then
+    echo "❌ Error: Cannot write to ${INSTALL_DIR}."
+    echo "   Re-run with administrator privileges or install manually via GitHub Releases."
+    exit 1
+fi
 
 TMP_DIR=$(mktemp -d)
 MOUNT_DIR=""
-trap 'if [ -n "$MOUNT_DIR" ]; then hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || true; rm -rf "$MOUNT_DIR"; fi; rm -rf "$TMP_DIR"' EXIT
+cleanup() {
+    if [ -n "$MOUNT_DIR" ]; then
+        hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || true
+        rm -rf "$MOUNT_DIR"
+    fi
+    rm -rf "$STAGING_APP" "$TMP_DIR"
+}
+trap cleanup EXIT
 
 echo "⬇️  Downloading latest MySound build..."
 DMG_PATH="${TMP_DIR}/MySound.dmg"
-
-# Fetch latest release DMG URL from GitHub Releases, fallback to main branch asset
-DOWNLOAD_URL=$(curl -s "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | grep "browser_download_url.*dmg" | cut -d : -f 2,3 | tr -d \" | xargs 2>/dev/null || true)
-
-if [ -z "$DOWNLOAD_URL" ]; then
-    DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${APP_NAME}.dmg"
-fi
+DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${APP_NAME}.dmg"
 
 curl -fSL "$DOWNLOAD_URL" -o "$DMG_PATH" || {
     echo "❌ Download failed. Please download MySound manually from GitHub Releases."
@@ -42,25 +51,55 @@ echo "📦 Mounting installer package..."
 MOUNT_DIR=$(mktemp -d)
 hdiutil attach "$DMG_PATH" -mountpoint "$MOUNT_DIR" -nobrowse -quiet
 
-echo "🚚 Installing to ${INSTALL_DIR}..."
-# Stop running instance if currently active
-killall "${APP_NAME}" 2>/dev/null || true
+SOURCE_APP="${MOUNT_DIR}/${APP_NAME}.app"
+if [ ! -d "$SOURCE_APP" ]; then
+    echo "❌ Error: ${APP_NAME}.app not found inside downloaded DMG."
+    exit 1
+fi
 
-rm -rf "$APP_PATH"
-cp -R "${MOUNT_DIR}/${APP_NAME}.app" "$INSTALL_DIR/"
+echo "🚚 Staging and installing to ${INSTALL_DIR}..."
+rm -rf "$STAGING_APP" "$BACKUP_APP"
+ditto "$SOURCE_APP" "$STAGING_APP"
+
+if ! codesign --verify --deep --strict "$STAGING_APP" 2>/dev/null; then
+    echo "❌ Error: Downloaded ${APP_NAME}.app failed code signature verification."
+    exit 1
+fi
 
 hdiutil detach "$MOUNT_DIR" -quiet
+rmdir "$MOUNT_DIR" 2>/dev/null || true
+MOUNT_DIR=""
 
-echo "🛡️  Clearing Gatekeeper quarantine & refreshing local signature..."
-xattr -rd com.apple.quarantine "$APP_PATH" 2>/dev/null || true
-# Preserve entitlements when re-signing — without this, the system-audio-capture
-# and audio-input entitlements are stripped, causing process tap failures.
-ENTITLEMENTS_TMP="${TMP_DIR}/entitlements.plist"
-codesign -d --entitlements - --xml "$APP_PATH" > "$ENTITLEMENTS_TMP" 2>/dev/null || true
-if [ -s "$ENTITLEMENTS_TMP" ]; then
-    codesign --force --deep --sign - --entitlements "$ENTITLEMENTS_TMP" "$APP_PATH" 2>/dev/null || true
+# Stop running instance only after staged bundle is verified
+killall "${APP_NAME}" 2>/dev/null || true
+
+# Atomic swap with rollback so an interrupted install never destroys an existing app
+if [ -d "$APP_PATH" ]; then
+    mv "$APP_PATH" "$BACKUP_APP"
+fi
+
+if mv "$STAGING_APP" "$APP_PATH"; then
+    rm -rf "$BACKUP_APP"
 else
-    codesign --force --deep --sign - "$APP_PATH" 2>/dev/null || true
+    echo "❌ Error: Failed to move new app into ${APP_PATH}; restoring previous installation."
+    rm -rf "$APP_PATH"
+    if [ -d "$BACKUP_APP" ]; then
+        mv "$BACKUP_APP" "$APP_PATH"
+    fi
+    exit 1
+fi
+
+echo "🛡️  Clearing Gatekeeper quarantine & checking signature..."
+xattr -rd com.apple.quarantine "$APP_PATH" 2>/dev/null || true
+
+# Only refresh signature for ad-hoc signed builds — never overwrite Developer ID signatures,
+# and never re-sign without valid XML entitlements containing system-audio-capture.
+if codesign -dv "$APP_PATH" 2>&1 | grep -q "Signature=adhoc"; then
+    ENTITLEMENTS_TMP="${TMP_DIR}/entitlements.plist"
+    codesign -d --entitlements - --xml "$APP_PATH" > "$ENTITLEMENTS_TMP" 2>/dev/null || true
+    if [ -s "$ENTITLEMENTS_TMP" ] && grep -q "com.apple.security.system-audio-capture" "$ENTITLEMENTS_TMP"; then
+        codesign --force --deep --sign - --entitlements "$ENTITLEMENTS_TMP" "$APP_PATH" 2>/dev/null || true
+    fi
 fi
 
 echo "================================================="

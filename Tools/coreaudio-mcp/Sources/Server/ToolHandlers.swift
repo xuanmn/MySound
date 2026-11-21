@@ -156,24 +156,147 @@ public struct ToolHandlers: Sendable {
     // =========================================================================
     // MARK: - Tool 4: check_realtime_safety
     // =========================================================================
+
+    /// Strips nested `/* ... */` block comments, `//` line comments, and double-quoted string literals
+    /// from Swift/C source code while preserving newline line numbers.
+    private static func stripCommentsAndStrings(from code: String) -> [String] {
+        var resultLines: [String] = []
+        var currentLine = ""
+        let chars = Array(code)
+        var i = 0
+        var blockCommentDepth = 0
+        var inString = false
+
+        while i < chars.count {
+            let c = chars[i]
+            let next: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
+
+            if c.isNewline {
+                resultLines.append(currentLine)
+                currentLine = ""
+                inString = false
+                i += 1
+                continue
+            }
+
+            if blockCommentDepth > 0 {
+                if c == "/" && next == "*" {
+                    blockCommentDepth += 1
+                    i += 2
+                } else if c == "*" && next == "/" {
+                    blockCommentDepth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
+
+            if inString {
+                if c == "\\" && next != nil {
+                    i += 2
+                } else if c == "\"" {
+                    inString = false
+                    currentLine.append(" ")
+                    i += 1
+                } else {
+                    i += 1
+                }
+                continue
+            }
+
+            if c == "/" && next == "/" {
+                // Skip to end of line
+                while i < chars.count && !chars[i].isNewline {
+                    i += 1
+                }
+                continue
+            }
+
+            if c == "/" && next == "*" {
+                blockCommentDepth = 1
+                currentLine.append(" ")
+                i += 2
+                continue
+            }
+
+            if c == "\"" {
+                inString = true
+                currentLine.append(" ")
+                i += 1
+                continue
+            }
+
+            currentLine.append(c)
+            i += 1
+        }
+        resultLines.append(currentLine)
+        return resultLines
+    }
+
+    private static func isIdentifierChar(_ ch: Character) -> Bool {
+        ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_")
+    }
+
+    /// Checks whether `pattern` occurs in `text` respecting identifier boundaries on leading/trailing
+    /// identifier characters (e.g. `Data(` will not match `readData(`, `Set(` will not match `myOffset(`).
+    private static func containsPatternWithBoundary(_ text: String, pattern: String) -> Bool {
+        guard !pattern.isEmpty else { return false }
+        let checkLeadingBoundary = pattern.first.map(isIdentifierChar) ?? false
+        let checkTrailingBoundary = pattern.last.map(isIdentifierChar) ?? false
+
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+              let range = text.range(of: pattern, range: searchStart..<text.endIndex) {
+            var leadingOK = true
+            if checkLeadingBoundary && range.lowerBound > text.startIndex {
+                let prevIdx = text.index(before: range.lowerBound)
+                if isIdentifierChar(text[prevIdx]) {
+                    leadingOK = false
+                }
+            }
+            var trailingOK = true
+            if checkTrailingBoundary && range.upperBound < text.endIndex {
+                if isIdentifierChar(text[range.upperBound]) {
+                    trailingOK = false
+                }
+            }
+            if leadingOK && trailingOK {
+                return true
+            }
+            searchStart = text.index(after: range.lowerBound)
+        }
+        return false
+    }
+
+    private static func escapeMarkdownCodeCell(_ snippet: String) -> String {
+        let escapedPipes = snippet.replacingOccurrences(of: "|", with: "\\|")
+        if escapedPipes.contains("`") {
+            return "`` " + escapedPipes.replacingOccurrences(of: "`", with: "\\`") + " ``"
+        }
+        return "`\(escapedPipes)`"
+    }
+
     public static func handleCheckRealtimeSafety(arguments: [String: Any]) -> CallToolResult {
         guard let code = arguments["code"] as? String, !code.trimmingCharacters(in: .whitespaces).isEmpty else {
             return .text("Error: Missing or empty 'code' parameter to audit.", isError: true)
         }
 
-        let lines = code.components(separatedBy: .newlines)
+        let rawLines = code.components(separatedBy: .newlines)
+        let strippedLines = stripCommentsAndStrings(from: code)
         var violations: [(lineNum: Int, lineText: String, rule: SafetyRule)] = []
 
-        for (index, line) in lines.enumerated() {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("//") || trimmed.hasPrefix("/*") {
+        for index in 0..<strippedLines.count {
+            let stripped = strippedLines[index].trimmingCharacters(in: .whitespaces)
+            if stripped.isEmpty {
                 continue
             }
+            let displayLine = (index < rawLines.count ? rawLines[index] : stripped).trimmingCharacters(in: .whitespaces)
 
             for rule in SafetyRegistry.allRules {
                 for pattern in rule.patterns {
-                    if trimmed.contains(pattern) {
-                        violations.append((lineNum: index + 1, lineText: trimmed, rule: rule))
+                    if containsPatternWithBoundary(stripped, pattern: pattern) {
+                        violations.append((lineNum: index + 1, lineText: displayLine, rule: rule))
                         break
                     }
                 }
@@ -186,7 +309,8 @@ public struct ToolHandlers: Sendable {
             report += "✅ **PASSED AUDIT**: No real-time audio anti-patterns detected.\n\n"
             report += "- No dynamic heap allocations (`malloc`, `Array`, `String`)\n"
             report += "- No Swift Concurrency async context hops (`Task`, `await`)\n"
-            report += "- No coarse/blocking dispatch locks (`sync`, `NSLock`)\n"
+            report += "- No blocking locks or dispatch queue synchronization (`sync`, `NSLock`, `os_unfair_lock`)\n"
+            report += "- No logging or I/O calls (`print`, `NSLog`, `os_log`)\n"
             report += "- No dynamic Objective-C messaging overhead\n\n"
             report += "> Note: Always ensure buffer sizes are bound to `inNumberFrames` and pointer offsets are validated."
             return .text(report)
@@ -203,7 +327,7 @@ public struct ToolHandlers: Sendable {
 
         for v in violations {
             let badge = v.rule.severity == .error ? "🔴 **ERROR**" : "🟡 **WARN**"
-            report += "| Line \(v.lineNum) | \(badge) | **\(v.rule.name)** | `\(v.lineText)` |\n"
+            report += "| Line \(v.lineNum) | \(badge) | **\(v.rule.name)** | \(escapeMarkdownCodeCell(v.lineText)) |\n"
         }
 
         report += "\n## Remediation Guidelines\n\n"

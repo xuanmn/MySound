@@ -4,15 +4,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN="${SCRIPT_DIR}/bin/coreaudio-mcp"
 
-if [ ! -f "${BIN}" ]; then
-  "${SCRIPT_DIR}/build.sh"
-fi
+# Always rebuild before running smoke tests so stale binaries are never tested silently.
+"${SCRIPT_DIR}/build.sh"
 
 echo "=== Running coreaudio-mcp Automated Smoke Tests ==="
 
 send_request() {
   local req="$1"
-  echo "$req" | "${BIN}" 2>/dev/null
+  printf '%s\n' "$req" | "${BIN}" 2>/dev/null
 }
 
 echo "Test 1: initialize handshake..."
@@ -39,6 +38,7 @@ echo "Test 4: tools/call get_api_details..."
 RESP4=$(send_request '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_api_details","arguments":{"symbol":"CATapDescription"}}}')
 echo "$RESP4" | grep -q "CATapDescription"
 echo "$RESP4" | grep -q "System Audio Recording"
+echo "$RESP4" | grep -q "Public Apple SDK API"
 echo "  Passed."
 
 echo "Test 5: tools/call get_code_recipe..."
@@ -46,25 +46,37 @@ RESP5=$(send_request '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"n
 echo "$RESP5" | grep -q "AudioHardwareCreateProcessTap"
 echo "  Passed."
 
-echo "Test 6: tools/call check_realtime_safety (detect unsafe malloc and Task)..."
-UNSAFE_REQ='{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"check_realtime_safety","arguments":{"code":"func render() {\n  malloc(1024)\n  Task { await doWork() }\n}"}}}'
+echo "Test 6: tools/call check_realtime_safety (detect unsafe malloc, Task, print, pipe escaping)..."
+UNSAFE_REQ='{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"check_realtime_safety","arguments":{"code":"func render() {\n  malloc(1024)\n  Task{ await doWork() }\n  print(\"a | b\")\n}"}}}'
 RESP6=$(send_request "$UNSAFE_REQ")
 echo "$RESP6" | grep -q "VIOLATIONS DETECTED"
 echo "$RESP6" | grep -q "Heap Allocation"
 echo "$RESP6" | grep -q "Swift Concurrency"
+echo "$RESP6" | grep -q "Logging or I/O"
+echo "$RESP6" | grep -Fq '\\|'
 echo "  Passed."
 
-echo "Test 7: tools/call check_realtime_safety (safe code passes)..."
-SAFE_REQ='{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"check_realtime_safety","arguments":{"code":"func render() {\n  vDSP_vsmul(samples, 1, &gain, samples, 1, count)\n}"}}}'
+echo "Test 7: tools/call check_realtime_safety (ignores comments, strings & substring identifiers)..."
+SAFE_REQ='{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"check_realtime_safety","arguments":{"code":"/* multi-line comment\n   malloc(1024)\n   Task { }\n*/\nfunc render() {\n  let msg = \"malloc(64) print(x)\" // Task { }\n  readData(ptr)\n  myOffset(4)\n  vDSP_vsmul(samples, 1, &gain, samples, 1, count)\n}"}}}'
 RESP7=$(send_request "$SAFE_REQ")
 echo "$RESP7" | grep -q "PASSED AUDIT"
 echo "  Passed."
 
-echo "Test 8: JSON-RPC notification produces no response & vDSP_maxv exists..."
-RESP8_NOTIF=$(send_request '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}')
-[ -z "$RESP8_NOTIF" ]
+echo "Test 8: JSON-RPC 2.0 notifications produce no response across all methods..."
+[ -z "$(send_request '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}')" ]
+[ -z "$(send_request '{"jsonrpc":"2.0","method":"ping","params":{}}')" ]
+[ -z "$(send_request '{"jsonrpc":"2.0","method":"tools/list","params":{}}')" ]
+[ -z "$(send_request '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_api_details","arguments":{"symbol":"vDSP_maxv"}}}')" ]
 RESP8_MAXV=$(send_request '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"get_api_details","arguments":{"symbol":"vDSP_maxv"}}}')
 echo "$RESP8_MAXV" | grep -q "vDSP_maxv"
 echo "  Passed."
 
-echo "=== All 8 Smoke Tests Passed Successfully! ==="
+echo "Test 9: JSON-RPC 2.0 parse error includes id:null and invalid jsonrpc returns -32600..."
+RESP9_PARSE=$(send_request '{not valid json')
+echo "$RESP9_PARSE" | grep -q '"id":null'
+echo "$RESP9_PARSE" | grep -q -- '-32700'
+RESP9_VER=$(send_request '{"jsonrpc":"1.0","id":9,"method":"ping"}')
+echo "$RESP9_VER" | grep -q -- '-32600'
+echo "  Passed."
+
+echo "=== All 9 Smoke Tests Passed Successfully! ==="

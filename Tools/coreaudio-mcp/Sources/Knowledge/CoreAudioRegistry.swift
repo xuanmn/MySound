@@ -3,22 +3,25 @@ import Foundation
 public struct CoreAudioRegistry: Sendable {
     public static let allEntities: [AudioApiEntity] = [
         // =========================================================================
-        // MARK: - Process Tap Private SPIs (macOS 14.2+)
+        // MARK: - CoreAudio Process Tap APIs (macOS 14.2+)
         // =========================================================================
         AudioApiEntity(
             symbol: "CATapDescription",
-            kind: .spiClass,
+            kind: .classType,
             framework: "CoreAudio",
-            header: "Private CoreAudio SPI (macOS 14.2+ Sonoma / macOS 15+ Sequoia)",
+            header: "<CoreAudio/CATapDescription.h>",
             availability: "macOS 14.2+ (Sonoma)",
-            isPrivateSPI: true,
+            isPrivateSPI: false,
             signature: "@objc(CATapDescription) public class CATapDescription : NSObject",
             summary: "Describes an audio process tap used to intercept per-application audio streams directly from the CoreAudio HAL.",
             parameters: [
                 ParameterDoc(name: "processes", type: "[AudioObjectID]", description: "The target CoreAudio process object IDs (from kAudioHardwarePropertyProcessObjectList) whose audio output will be tapped."),
                 ParameterDoc(name: "mono", type: "Bool", description: "If true, downmixes intercepted multi-channel audio to mono."),
-                ParameterDoc(name: "mixdown", type: "Bool", description: "If true, applies system mixdown to the tapped stream."),
-                ParameterDoc(name: "privateTapDictionary", type: "[String: Any]", description: "Internal dictionary configuring process IDs, UUIDs, and tap isolation flags.")
+                ParameterDoc(name: "mixdown", type: "Bool", description: "If true, applies mono or stereo mixdown to the tapped stream."),
+                ParameterDoc(name: "muteBehavior", type: "CATapMuteBehavior", description: "Controls whether tapped processes remain audible on hardware (.unmuted), are muted at source (.muted), or muted only while tapped (.mutedWhenTapped)."),
+                ParameterDoc(name: "isPrivate", type: "Bool", description: "If true, restricts tap visibility to the creating client process."),
+                ParameterDoc(name: "uuid", type: "UUID", description: "Unique tap identifier referenced by kAudioSubTapUIDKey in an Aggregate Device descriptor."),
+                ParameterDoc(name: "deviceUID", type: "String?", description: "Optional target physical output device UID when tapping a specific device.")
             ],
             returnInfo: "Initializes a tap description instance to be passed to AudioHardwareCreateProcessTap.",
             requiredEntitlements: [
@@ -29,9 +32,9 @@ public struct CoreAudioRegistry: Sendable {
             ],
             realTimeSafety: "Configuration object only. Allocate and configure on the Main/Coordinating thread. Never touch inside the real-time IO callback.",
             commonPitfalls: [
-                "Instantiating CATapDescription without System Audio Recording permission returns an invalid description or causes AudioHardwareCreateProcessTap to return 0x6e6f7065 ('nope') or 560227702.",
+                "Missing System Audio Recording permission or entitlements causes AudioHardwareCreateProcessTap to fail with 1852797029 ('nope' / kAudioHardwareIllegalOperationError), 1701737535 ('ent?'), or -66753.",
                 "If the target process terminates while a tap is active, the tap must be destroyed using AudioHardwareDestroyProcessTap to prevent memory and AudioObjectID leaks in coreaudiod.",
-                "Intercepting an app's tap mutes its direct hardware output unless you route the audio to an aggregate device or loopback device."
+                "Intercepting an app's tap with .muted silences its direct hardware output until you route the tap into an Aggregate Device IO proc."
             ],
             relatedSymbols: ["AudioHardwareCreateProcessTap", "AudioHardwareDestroyProcessTap", "AudioHardwareCreateAggregateDevice"]
         ),
@@ -40,16 +43,16 @@ public struct CoreAudioRegistry: Sendable {
             symbol: "AudioHardwareCreateProcessTap",
             kind: .function,
             framework: "CoreAudio",
-            header: "Private CoreAudio SPI (AudioHardware.h extension)",
+            header: "<CoreAudio/AudioHardwareTapping.h>",
             availability: "macOS 14.2+ (Sonoma)",
-            isPrivateSPI: true,
-            signature: "func AudioHardwareCreateProcessTap(_ description: CATapDescription, _ outTapID: UnsafeMutablePointer<AudioObjectID>) -> OSStatus",
+            isPrivateSPI: false,
+            signature: "func AudioHardwareCreateProcessTap(_ inDescription: CATapDescription, _ outTapID: UnsafeMutablePointer<AudioObjectID>) -> OSStatus",
             summary: "Creates a CoreAudio process tap object (`AudioObjectID`) corresponding to the given CATapDescription.",
             parameters: [
-                ParameterDoc(name: "description", type: "CATapDescription", description: "The tap configuration describing targeted process IDs and channel layout."),
+                ParameterDoc(name: "inDescription", type: "CATapDescription", description: "The tap configuration describing targeted process object IDs, mute behavior, and channel layout."),
                 ParameterDoc(name: "outTapID", type: "UnsafeMutablePointer<AudioObjectID>", description: "Pointer to receive the created tap's AudioObjectID.")
             ],
-            returnInfo: "Returns `noErr` (0) on success, or an OSStatus error code (e.g. 560227702, kAudioHardwareIllegalOperationError).",
+            returnInfo: "Returns `noErr` (0) on success, or an OSStatus error code (e.g. 1852797029 / 'nope' = kAudioHardwareIllegalOperationError, 1701737535 / 'ent?' = missing entitlement, -66753 = TCC denied, 560947818 / '!obj' = kAudioHardwareBadObjectError, 560227702 / '!dev' = kAudioHardwareBadDeviceError).",
             requiredEntitlements: [
                 "System Audio Recording TCC Permission",
                 "com.apple.security.system-audio-capture",
@@ -58,7 +61,7 @@ public struct CoreAudioRegistry: Sendable {
             realTimeSafety: "Must be called on a setup/coordination thread. Blocking IPC call to coreaudiod.",
             commonPitfalls: [
                 "Failing to destroy the tap when the tapped process dies leaks virtual tap objects in coreaudiod.",
-                "Requires dynamic symbol resolution via dlsym or Objective-C runtime linkage if building with strict SDK header enforcement."
+                "Pass CoreAudio process AudioObjectIDs (from kAudioHardwarePropertyProcessObjectList), not raw Unix PIDs."
             ],
             relatedSymbols: ["CATapDescription", "AudioHardwareDestroyProcessTap"]
         ),
@@ -67,21 +70,42 @@ public struct CoreAudioRegistry: Sendable {
             symbol: "AudioHardwareDestroyProcessTap",
             kind: .function,
             framework: "CoreAudio",
-            header: "Private CoreAudio SPI (AudioHardware.h extension)",
+            header: "<CoreAudio/AudioHardwareTapping.h>",
             availability: "macOS 14.2+ (Sonoma)",
-            isPrivateSPI: true,
-            signature: "func AudioHardwareDestroyProcessTap(_ tapID: AudioObjectID) -> OSStatus",
+            isPrivateSPI: false,
+            signature: "func AudioHardwareDestroyProcessTap(_ inTapID: AudioObjectID) -> OSStatus",
             summary: "Destroys a previously created process tap and frees its allocated resources in the HAL.",
             parameters: [
-                ParameterDoc(name: "tapID", type: "AudioObjectID", description: "The identifier of the tap returned by AudioHardwareCreateProcessTap.")
+                ParameterDoc(name: "inTapID", type: "AudioObjectID", description: "The identifier of the tap returned by AudioHardwareCreateProcessTap.")
             ],
             returnInfo: "Returns `noErr` (0) on success, or an OSStatus error code.",
             requiredEntitlements: [],
             realTimeSafety: "Must be called on a background/management thread, never inside an audio IO proc.",
             commonPitfalls: [
-                "Calling destroy while an IOProc or Aggregate Device is actively reading the tap can cause coreaudiod watchdog resets."
+                "Always stop the Aggregate Device IOProc, destroy the IOProcID, and destroy the Aggregate Device before destroying the tap."
             ],
             relatedSymbols: ["AudioHardwareCreateProcessTap", "CATapDescription"]
+        ),
+
+        AudioApiEntity(
+            symbol: "responsibility_get_pid_responsible_for_pid",
+            kind: .function,
+            framework: "CoreAudio / libproc (Private SPI)",
+            header: "Private Darwin / LaunchServices SPI (resolved via dlsym)",
+            availability: "macOS 10.14+",
+            isPrivateSPI: true,
+            signature: "func responsibility_get_pid_responsible_for_pid(_ pid: pid_t) -> pid_t",
+            summary: "Private macOS SPI returning the LaunchServices-responsible parent application PID for a sandboxed helper process (e.g., Chrome Helper or Safari WebContent).",
+            parameters: [
+                ParameterDoc(name: "pid", type: "pid_t", description: "Process ID of the helper or child process.")
+            ],
+            returnInfo: "Returns the responsible application's `pid_t`, or the input `pid` / negative error value on failure.",
+            requiredEntitlements: [],
+            realTimeSafety: "Non-real-time setup/discovery call only. Resolve once via dlsym and call outside the audio IO thread.",
+            commonPitfalls: [
+                "Undocumented SPI — resolve dynamically via dlsym with graceful fallback to bundle-path matching if the symbol is ever removed."
+            ],
+            relatedSymbols: ["kAudioHardwarePropertyProcessObjectList"]
         ),
 
         // =========================================================================

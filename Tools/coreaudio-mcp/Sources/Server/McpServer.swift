@@ -7,6 +7,7 @@ public final class McpServer: @unchecked Sendable {
 
     public init(transport: StdioTransport = .shared) {
         self.transport = transport
+        self.encoder.outputFormatting = [.withoutEscapingSlashes]
     }
 
     public func start() {
@@ -33,6 +34,21 @@ public final class McpServer: @unchecked Sendable {
     }
 
     private func handleRequest(_ request: JsonRpcRequest) {
+        guard request.jsonrpc == "2.0" else {
+            sendError(id: request.id, error: .invalidRequest)
+            return
+        }
+
+        // Per JSON-RPC 2.0 §4.1, servers MUST NOT reply to notifications (requests without `id`).
+        if request.id == nil {
+            if request.method == "notifications/initialized" {
+                transport.log("Client completed initialization handshake.")
+            } else {
+                transport.log("Received notification '\(request.method)' (no response emitted).")
+            }
+            return
+        }
+
         switch request.method {
         case "initialize":
             let serverInfo = ServerInfo(name: "coreaudio-mcp", version: "1.0.0")
@@ -44,8 +60,8 @@ public final class McpServer: @unchecked Sendable {
             sendResult(id: request.id, result: initResult)
 
         case "notifications/initialized":
-            // Notification; no response needed per JSON-RPC / MCP specs
             transport.log("Client completed initialization handshake.")
+            sendResult(id: request.id, result: [String: String]())
 
         case "ping":
             sendResult(id: request.id, result: [String: String]())
@@ -59,9 +75,7 @@ public final class McpServer: @unchecked Sendable {
 
         default:
             transport.log("Unhandled method: \(request.method)")
-            if request.id != nil {
-                sendError(id: request.id, error: .methodNotFound)
-            }
+            sendError(id: request.id, error: .methodNotFound)
         }
     }
 
@@ -96,7 +110,7 @@ public final class McpServer: @unchecked Sendable {
         return [
             ToolDefinition(
                 name: "search_apis",
-                description: "Search across macOS CoreAudio APIs, private SPIs (CATapDescription), HAL properties, and Accelerate vDSP functions.",
+                description: "Search across macOS CoreAudio Process Tap APIs (CATapDescription), HAL properties, private SPIs, and Accelerate vDSP functions.",
                 inputSchema: AnyCodable([
                     "type": "object",
                     "properties": [
@@ -106,7 +120,7 @@ public final class McpServer: @unchecked Sendable {
                         ],
                         "framework": [
                             "type": "string",
-                            "description": "Optional framework filter: 'CoreAudio', 'vDSP', or 'AudioToolbox'"
+                            "description": "Optional framework filter: 'CoreAudio' or 'Accelerate' (or 'vDSP')"
                         ],
                         "only_spi": [
                             "type": "boolean",

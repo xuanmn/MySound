@@ -25,7 +25,8 @@ let status = AudioHardwareCreateProcessTap(tapDesc, &tapID)
 
 guard status == noErr else {
     print("Failed to create process tap: \(status)")
-    // Status 560227702 / -66753 indicates missing System Audio Recording TCC permission.
+    // Status 1852797029 ('nope' / kAudioHardwareIllegalOperationError), 1701737535 ('ent?'),
+    // or -66753 indicates missing System Audio Recording TCC permission or entitlements.
     throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
 }
 
@@ -131,44 +132,40 @@ func applyVolumeGain(
 
         CodeRecipe(
             id: "lock_free_volume_store",
-            title: "Microsecond Lock-Protected Real-Time Volume Lookup",
+            title: "Thread-Safe Volume Store (OSAllocatedUnfairLock) & Atomic RT Control",
             category: "Threading & Safety",
-            summary: "Thread-safe scalar lookup using os_unfair_lock designed to safely bridge UI state and real-time audio threads.",
+            summary: "Combines OSAllocatedUnfairLock for non-real-time UI/worker state with relaxed C atomics for lock-free real-time audio callbacks.",
             code: #"""
 import Foundation
 import os
 
-final class VolumeStore: @unchecked Sendable {
-    private var _lock = os_unfair_lock_s()
-    private var volumes: [pid_t: Float] = [:]
+// 1. Non-RT shared state: use OSAllocatedUnfairLock (macOS 13+).
+//    NEVER store `os_unfair_lock_s` inline as a Swift class property — passing `&_lock`
+//    across threads violates Swift's Law of Exclusivity and os_unfair_lock's stable-address contract.
+final class VolumeStore: Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: [pid_t: Float]())
 
-    /// Called from real-time audio callback.
-    /// Fast microsecond scalar lookup without thread hopping or allocations.
     func get(_ pid: pid_t) -> Float {
-        os_unfair_lock_lock(&_lock)
-        defer { os_unfair_lock_unlock(&_lock) }
-        return volumes[pid] ?? 1.0
+        lock.withLock { $0[pid] ?? 1.0 }
     }
 
-    /// Called from UI thread.
     func set(_ pid: pid_t, _ volume: Float) {
-        os_unfair_lock_lock(&_lock)
-        defer { os_unfair_lock_unlock(&_lock) }
-        volumes[pid] = volume
+        lock.withLock { $0[pid] = volume }
     }
 
-    /// Clean up on process termination.
     func remove(_ pid: pid_t) {
-        os_unfair_lock_lock(&_lock)
-        defer { os_unfair_lock_unlock(&_lock) }
-        volumes.removeValue(forKey: pid)
+        lock.withLock { _ = $0.removeValue(forKey: pid) }
     }
 }
+
+// 2. Real-time audio callback state: use a per-tap control block backed by
+//    relaxed C11/Clang atomics (`__atomic_load_n` / `__atomic_store_n`), with
+//    zero locks, zero dictionary hashing, and zero allocations on the audio thread.
 """#,
             keyTakeaways: [
-                "Never use Swift actors or async/await inside real-time audio callbacks.",
-                "os_unfair_lock is a low-overhead, non-reentrant lock with priority inversion avoidance.",
-                "Lookup returns a default scalar (1.0) immediately if the PID has not been explicitly configured."
+                "Never store `os_unfair_lock_s` inline as a Swift class property; use `OSAllocatedUnfairLock` (macOS 13+) instead.",
+                "Never acquire locks or hash dictionaries inside the real-time audio callback — share scalar gain via relaxed atomics.",
+                "Keep UserDefaults / disk I/O strictly outside unfair locks."
             ]
         )
     ]

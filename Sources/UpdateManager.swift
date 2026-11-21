@@ -139,9 +139,16 @@ class UpdateManager: ObservableObject {
         let currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         
         if Self.isVersionNewer(newVersion: version, currentVersion: currentVersion) {
+            guard let parsedURL = URL(string: downloadUrl), Self.isTrustedUpdateURL(parsedURL) else {
+                AppLogger.shared.log("Rejected untrusted update URL: \(downloadUrl)")
+                if manual {
+                    self.showErrorAlert(error: "Update metadata contained an untrusted download URL.")
+                }
+                return
+            }
             self.isUpdateAvailable = true
             self.latestVersion = version
-            self.updateURL = URL(string: downloadUrl)
+            self.updateURL = parsedURL
             
             if manual {
                 self.showUpdateAlert(version: version)
@@ -150,34 +157,130 @@ class UpdateManager: ObservableObject {
             self.showNoUpdateAlert()
         }
     }
-    
-    /// Compares two semver strings (e.g. "1.3.1" > "1.3.0" -> true).
-    /// Handles differing segment lengths (e.g. "1.3" vs "1.3.0").
+
+    /// Validates that an update download or fallback browser URL uses HTTPS on a trusted GitHub host for this repository.
+    nonisolated static func isTrustedUpdateURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        let path = url.standardized.path.lowercased()
+        switch host {
+        case "github.com", "raw.githubusercontent.com":
+            return path.hasPrefix("/xuanmn/mysound/")
+        case "objects.githubusercontent.com", "release-assets.githubusercontent.com":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private struct ParsedSemVer {
+        let core: [Int]
+        let prerelease: [String]
+    }
+
+    private nonisolated static func parseSemVer(_ raw: String) -> ParsedSemVer? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.first == "v" || trimmed.first == "V" {
+            trimmed.removeFirst()
+        }
+        guard !trimmed.isEmpty else { return nil }
+
+        // Strip +build metadata (SemVer 2.0.0 §10: build metadata does not affect precedence)
+        let withoutBuild = trimmed.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)[0]
+        let parts = withoutBuild.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let corePart = String(parts[0])
+        let coreSegments = corePart.split(separator: ".")
+        guard !coreSegments.isEmpty else { return nil }
+
+        var coreInts: [Int] = []
+        coreInts.reserveCapacity(coreSegments.count)
+        for seg in coreSegments {
+            guard let val = Int(seg), val >= 0 else { return nil }
+            coreInts.append(val)
+        }
+
+        let prerelease: [String]
+        if parts.count > 1 && !parts[1].isEmpty {
+            prerelease = parts[1].split(separator: ".").map(String.init)
+        } else {
+            prerelease = []
+        }
+
+        return ParsedSemVer(core: coreInts, prerelease: prerelease)
+    }
+
+    /// Compares two SemVer 2.0.0 strings (e.g. "2.0.0" > "2.0.0-beta.1" > "1.8.0").
+    /// Handles optional leading "v"/"V", differing core segment lengths ("2.0" == "2.0.0"),
+    /// prerelease precedence, and ignored "+build" metadata.
     nonisolated static func isVersionNewer(newVersion: String, currentVersion: String) -> Bool {
-        let cleanNew = newVersion.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
-        let cleanCurrent = currentVersion.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
-        let newComponents = cleanNew.split(separator: ".").compactMap { Int($0) }
-        let currentComponents = cleanCurrent.split(separator: ".").compactMap { Int($0) }
-        
-        let maxCount = max(newComponents.count, currentComponents.count)
+        guard let newSemVer = parseSemVer(newVersion),
+              let currentSemVer = parseSemVer(currentVersion) else {
+            return false
+        }
+
+        let maxCount = max(newSemVer.core.count, currentSemVer.core.count)
         for i in 0..<maxCount {
-            let newComponent = i < newComponents.count ? newComponents[i] : 0
-            let currentComponent = i < currentComponents.count ? currentComponents[i] : 0
-            
+            let newComponent = i < newSemVer.core.count ? newSemVer.core[i] : 0
+            let currentComponent = i < currentSemVer.core.count ? currentSemVer.core[i] : 0
             if newComponent > currentComponent { return true }
             if newComponent < currentComponent { return false }
         }
+
+        // Core versions are equal — apply SemVer 2.0.0 §11 prerelease precedence
+        let newPre = newSemVer.prerelease
+        let curPre = currentSemVer.prerelease
+        if newPre.isEmpty && curPre.isEmpty { return false }
+        if newPre.isEmpty && !curPre.isEmpty { return true }  // Stable release > prerelease
+        if !newPre.isEmpty && curPre.isEmpty { return false } // Prerelease < stable release
+
+        let preMax = max(newPre.count, curPre.count)
+        for i in 0..<preMax {
+            if i >= curPre.count { return true }
+            if i >= newPre.count { return false }
+            let lhs = newPre[i]
+            let rhs = curPre[i]
+            if lhs == rhs { continue }
+            switch (Int(lhs), Int(rhs)) {
+            case let (lInt?, rInt?):
+                return lInt > rInt
+            case (_?, nil):
+                return false // Numeric identifiers have lower precedence than non-numeric
+            case (nil, _?):
+                return true
+            case (nil, nil):
+                return lhs > rhs
+            }
+        }
         return false
+    }
+
+    /// Runs an external tool asynchronously without blocking @MainActor.
+    private nonisolated static func runProcess(executablePath: String, arguments: [String]) async throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, Error>) in
+            process.terminationHandler = { proc in
+                continuation.resume(returning: proc.terminationStatus)
+            }
+            do {
+                try process.run()
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
     }
     
     // MARK: - In-App Update Pipeline
     
     /// Performs an in-place automatic update:
-    /// 1. Downloads the update ZIP file with real-time progress reporting.
+    /// 1. Downloads the update ZIP file using an uncached ephemeral session with real-time progress.
     /// 2. Extracts the ZIP using macOS `/usr/bin/ditto` (preserving code signatures and symlinks).
-    /// 3. Locates the `.app` bundle within the extracted archive.
-    /// 4. Executes a non-blocking bash script that waits for current process termination,
-    ///    replaces the existing `.app` on disk, launches the new version, and exits.
+    /// 3. Validates the extracted `.app` bundle identity and code signature (`codesign --verify --deep --strict`).
+    /// 4. Verifies destination path (handling DMG mounts and Gatekeeper App Translocation) and writability.
+    /// 5. Executes a bounded replacement script with safe rollback and Developer-ID-preserving signing.
     func performInAppUpdate() {
         guard let downloadURL = updateURL, !isDownloading else { return }
         
@@ -187,12 +290,18 @@ class UpdateManager: ObservableObject {
             zipURL = downloadURL
         } else if downloadURL.absoluteString.contains("github.com/xuanmn/MySound/releases") {
             if let ver = latestVersion {
-                zipURL = URL(string: "https://github.com/xuanmn/MySound/releases/download/v\(ver)/MySound.zip") ?? downloadURL
+                let cleanVer = ver.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+                zipURL = URL(string: "https://github.com/xuanmn/MySound/releases/download/v\(cleanVer)/MySound.zip") ?? downloadURL
             } else {
                 zipURL = URL(string: "https://github.com/xuanmn/MySound/releases/latest/download/MySound.zip") ?? downloadURL
             }
         } else {
             zipURL = downloadURL
+        }
+
+        guard Self.isTrustedUpdateURL(zipURL) else {
+            showErrorAlert(error: "Refused to download update from untrusted URL.")
+            return
         }
 
         isDownloading = true
@@ -201,28 +310,33 @@ class UpdateManager: ObservableObject {
 
         Task { [weak self] in
             guard let self else { return }
-            // Create the download session outside the do block so it can be invalidated in all paths
+            // Ephemeral no-cache session prevents stale cached archives across releases
             let delegate = DownloadProgressDelegate { [weak self] progress in
                 Task { @MainActor [weak self] in
                     self?.downloadProgress = progress
                     self?.updateStatus = "Downloading update (\(Int(progress * 100))%)..."
                 }
             }
-            let downloadSession = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            let downloadConfig = URLSessionConfiguration.ephemeral
+            downloadConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            downloadConfig.urlCache = nil
+            let downloadSession = URLSession(configuration: downloadConfig, delegate: delegate, delegateQueue: nil)
             
             do {
                 // Step 1: Stream download using URLSessionDownloadDelegate to track progress smoothly
-                let (tempFileURL, response) = try await downloadSession.download(from: zipURL)
+                var downloadRequest = URLRequest(url: zipURL)
+                downloadRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                let (tempFileURL, response) = try await downloadSession.download(for: downloadRequest)
 
                 guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
                     throw NSError(domain: "UpdateError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to download update package (HTTP status \((response as? HTTPURLResponse)?.statusCode ?? 0)). Please ensure a release asset is published on GitHub."])
                 }
+                if let finalURL = response.url, !Self.isTrustedUpdateURL(finalURL) {
+                    throw NSError(domain: "UpdateError", code: 5, userInfo: [NSLocalizedDescriptionKey: "Update download redirected to an untrusted host."])
+                }
                 
                 // Move downloaded temp file to a known temporary location
-                let tempZipURL = FileManager.default.temporaryDirectory.appendingPathComponent("MySound_Update.zip")
-                if FileManager.default.fileExists(atPath: tempZipURL.path) {
-                    try? FileManager.default.removeItem(at: tempZipURL)
-                }
+                let tempZipURL = FileManager.default.temporaryDirectory.appendingPathComponent("MySound_Update_\(UUID().uuidString).zip")
                 try FileManager.default.moveItem(at: tempFileURL, to: tempZipURL)
                 
                 // Invalidate the download session to break the delegate retain cycle
@@ -237,30 +351,16 @@ class UpdateManager: ObservableObject {
                 let tempExtractDir = FileManager.default.temporaryDirectory.appendingPathComponent("MySound_Update_\(UUID().uuidString)")
                 try FileManager.default.createDirectory(at: tempExtractDir, withIntermediateDirectories: true)
                 
-                // Extract using macOS `ditto -x -k`.
-                // `ditto` is preferred over `unzip` because it properly handles macOS metadata,
-                // extended attributes, and bundle symlinks required by signed .app bundles.
-                let dittoProcess = Process()
-                dittoProcess.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-                dittoProcess.arguments = ["-x", "-k", tempZipURL.path, tempExtractDir.path]
-                
-                // Use CheckedContinuation for non-blocking async Process execution
-                let dittoStatus = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, Error>) in
-                    dittoProcess.terminationHandler = { process in
-                        continuation.resume(returning: process.terminationStatus)
-                    }
-                    do {
-                        try dittoProcess.run()
-                    } catch {
-                        continuation.resume(throwing: error)
-                    }
-                }
-                
+                // Extract using macOS `ditto -x -k` (preserves signatures, metadata, and symlinks)
+                let dittoStatus = try await Self.runProcess(
+                    executablePath: "/usr/bin/ditto",
+                    arguments: ["-x", "-k", tempZipURL.path, tempExtractDir.path]
+                )
                 guard dittoStatus == 0 else {
                     throw NSError(domain: "UpdateError", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to extract update package."])
                 }
                 
-                // Step 3: Find the .app bundle inside the extracted contents
+                // Step 3: Validate the extracted .app bundle and verify its code signature
                 let fileManager = FileManager.default
                 let contents = try fileManager.contentsOfDirectory(atPath: tempExtractDir.path)
                 guard let appName = contents.first(where: { $0.hasSuffix(".app") }) else {
@@ -274,17 +374,36 @@ class UpdateManager: ObservableObject {
                     throw NSError(domain: "UpdateError", code: 4, userInfo: [NSLocalizedDescriptionKey: "Extracted update bundle is invalid or corrupted."])
                 }
 
+                await MainActor.run {
+                    self.updateStatus = "Verifying update signature..."
+                }
+                let verifyStatus = try await Self.runProcess(
+                    executablePath: "/usr/bin/codesign",
+                    arguments: ["--verify", "--deep", "--strict", newAppPath]
+                )
+                guard verifyStatus == 0 else {
+                    throw NSError(domain: "UpdateError", code: 6, userInfo: [NSLocalizedDescriptionKey: "Downloaded update failed code signature verification."])
+                }
+
+                // Step 4: Resolve target installation path (handling mounted DMG volumes & Gatekeeper App Translocation)
                 var currentAppPath = Bundle.main.bundlePath
-                // Guard against running from a mounted DMG volume — resolve the actual
-                // installation directory by checking ~/Applications first, then /Applications.
-                if currentAppPath.hasPrefix("/Volumes/") {
-                    let userAppsPath = NSHomeDirectory() + "/Applications/MySound.app"
+                if currentAppPath.hasPrefix("/Volumes/") || currentAppPath.contains("/AppTranslocation/") {
+                    let userAppsDir = NSHomeDirectory() + "/Applications"
+                    let userAppsPath = userAppsDir + "/MySound.app"
                     let systemAppsPath = "/Applications/MySound.app"
                     if fileManager.fileExists(atPath: userAppsPath) {
                         currentAppPath = userAppsPath
-                    } else {
+                    } else if fileManager.isWritableFile(atPath: "/Applications") {
                         currentAppPath = systemAppsPath
+                    } else {
+                        try? fileManager.createDirectory(atPath: userAppsDir, withIntermediateDirectories: true)
+                        currentAppPath = userAppsPath
                     }
+                }
+
+                let targetParentDir = (currentAppPath as NSString).deletingLastPathComponent
+                guard fileManager.isWritableFile(atPath: targetParentDir) else {
+                    throw NSError(domain: "UpdateError", code: 7, userInfo: [NSLocalizedDescriptionKey: "Cannot write to \(targetParentDir). Please update manually or move MySound.app to ~/Applications."])
                 }
                 
                 let pid = ProcessInfo.processInfo.processIdentifier
@@ -293,17 +412,23 @@ class UpdateManager: ObservableObject {
                     self.updateStatus = "Installing & Relaunching..."
                 }
                 
-                // Step 4: Self-replacement bash script.
-                // - Loops with `kill -0 <pid>` until current MySound process completely terminates.
-                // - Backs up existing bundle, moves new bundle into place (rolling back if mv fails),
-                //   clears quarantine & refreshes ad-hoc signature with entitlements, and launches.
-                // - Cleans up temporary extraction files.
-                // Shell-escape paths to handle directories with spaces or special characters.
+                // Step 5: Self-replacement bash script.
+                // - Bounded wait loop (max 30s) for current MySound process termination.
+                // - Backs up existing bundle, moves new bundle into place (clearing any partial copy
+                //   before rolling back on failure), clears quarantine, and refreshes signature ONLY
+                //   for ad-hoc builds (never destroying Developer ID signatures or stripping entitlements).
                 func shellEscape(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
                 let backupAppPath = currentAppPath + ".bak"
                 let entitlementsTmpPath = tempExtractDir.appendingPathComponent("entitlements.plist").path
                 let relaunchScript = """
+                TRIES=0
                 while kill -0 \(pid) 2>/dev/null; do
+                    TRIES=$((TRIES + 1))
+                    if [ "$TRIES" -ge 150 ]; then
+                        rm -rf \(shellEscape(tempExtractDir.path))
+                        rm -f \(shellEscape(tempZipURL.path))
+                        exit 1
+                    fi
                     sleep 0.2
                 done
                 rm -rf \(shellEscape(backupAppPath))
@@ -311,13 +436,14 @@ class UpdateManager: ObservableObject {
                     if mv \(shellEscape(newAppPath)) \(shellEscape(currentAppPath)); then
                         rm -rf \(shellEscape(backupAppPath))
                         xattr -rd com.apple.quarantine \(shellEscape(currentAppPath)) 2>/dev/null || true
-                        codesign -d --entitlements - --xml \(shellEscape(currentAppPath)) > \(shellEscape(entitlementsTmpPath)) 2>/dev/null || true
-                        if [ -s \(shellEscape(entitlementsTmpPath)) ]; then
-                            codesign --force --deep --sign - --entitlements \(shellEscape(entitlementsTmpPath)) \(shellEscape(currentAppPath)) 2>/dev/null || true
-                        else
-                            codesign --force --deep --sign - \(shellEscape(currentAppPath)) 2>/dev/null || true
+                        if codesign -dv \(shellEscape(currentAppPath)) 2>&1 | grep -q "Signature=adhoc"; then
+                            codesign -d --entitlements - --xml \(shellEscape(currentAppPath)) > \(shellEscape(entitlementsTmpPath)) 2>/dev/null || true
+                            if [ -s \(shellEscape(entitlementsTmpPath)) ] && grep -q "com.apple.security.system-audio-capture" \(shellEscape(entitlementsTmpPath)); then
+                                codesign --force --deep --sign - --entitlements \(shellEscape(entitlementsTmpPath)) \(shellEscape(currentAppPath)) 2>/dev/null || true
+                            fi
                         fi
                     elif [ -d \(shellEscape(backupAppPath)) ]; then
+                        rm -rf \(shellEscape(currentAppPath))
                         mv \(shellEscape(backupAppPath)) \(shellEscape(currentAppPath))
                     fi
                 fi
@@ -339,12 +465,12 @@ class UpdateManager: ObservableObject {
             } catch {
                 // Invalidate the download session to break the delegate retain cycle
                 downloadSession.invalidateAndCancel()
-                // If automatic update fails, alert user and offer browser download fallback
+                // If automatic update fails, alert user and offer browser download fallback (trusted HTTPS only)
                 await MainActor.run {
                     self.isDownloading = false
                     self.updateStatus = nil
                     self.showErrorAlert(error: "Automatic update failed: \(error.localizedDescription)\n\nOpening download link in browser instead.")
-                    if let url = self.updateURL {
+                    if let url = self.updateURL, Self.isTrustedUpdateURL(url) {
                         NSWorkspace.shared.open(url)
                     }
                 }

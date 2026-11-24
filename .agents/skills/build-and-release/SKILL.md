@@ -46,7 +46,8 @@ Ensure all output artifacts exist and entitlements are properly embedded:
 ls -lh build/MySound.app build/MySound.dmg build/MySound.zip
 
 # Verify security entitlements (audio capture, audio input, sandbox false)
-codesign -d --entitlements :- build/MySound.app
+codesign --verify --deep --strict build/MySound.app
+codesign -d --entitlements - --xml build/MySound.app
 
 # Verify Apple Silicon (arm64) architecture
 file build/MySound.app/Contents/MacOS/MySound

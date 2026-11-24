@@ -170,6 +170,8 @@ class AudioTapManager: NSObject, ObservableObject {
     /// Set to `true` when `AudioHardwareCreateProcessTap` fails with a TCC / entitlement permission error;
     /// cleared automatically once a tap or permission probe succeeds.
     @Published var isPermissionDenied: Bool = false
+    /// Monotonic counter incremented whenever `coreaudiod` restarts, signaling views to re-register HAL listeners.
+    @Published var halGeneration: UInt64 = 0
 
     /// UserDefaults key for storing user's preferred output device UID.
     private let preferredOutputDeviceUIDKey = "MySoundPreferredOutputDeviceUID"
@@ -577,6 +579,7 @@ class AudioTapManager: NSObject, ObservableObject {
         setupProcessListListener()
         setupHardwareListeners()
         refreshOutputDevices()
+        halGeneration &+= 1
 
         for pid in previouslyTappedPIDs {
             if volumeStore.get(pid) < 0.999 {
@@ -631,8 +634,8 @@ class AudioTapManager: NSObject, ObservableObject {
             }
         }
 
-        if deviceChanged && current != nil {
-            // Re-bind all active taps to the new physical output device
+        if (deviceChanged || deviceIDChanged) && current != nil && !activeTaps.isEmpty {
+            // Re-bind all active taps to the new physical output device (including same-UID re-enumeration)
             recreateAllTaps()
         }
     }
@@ -812,7 +815,7 @@ class AudioTapManager: NSObject, ObservableObject {
     ///    to the physical output device with clock sync and drift compensation.
     /// 4. Format inspection: Verifies both input and output streams are 32-bit Float Linear PCM and
     ///    captures exact interleaving / channel layout metadata for `AudioDSP`.
-    /// 5. `AudioDeviceCreateIOProcIDWithBlock` + `AudioDeviceStart`: Runs lock-free real-time DSP.
+    /// 5. `AudioDeviceCreateIOProcID` (C function pointer) + `AudioDeviceStart`: Runs lock-free real-time DSP.
     private func createTap(for targetPID: pid_t) {
         guard #available(macOS 14.2, *) else {
             AppLogger.shared.log("Process taps require macOS 14.2 or later.")
@@ -820,6 +823,10 @@ class AudioTapManager: NSObject, ObservableObject {
         }
         let mainPID = getMainAppPID(for: targetPID)
         if activeTaps[mainPID] != nil { return }
+        if let lastFailure = tapCreationBackoff[mainPID],
+           (CFAbsoluteTimeGetCurrent() - lastFailure) < tapCreationBackoffInterval {
+            return
+        }
 
         guard let outputDeviceUID = getDefaultOutputDeviceUID() else {
             AppLogger.shared.log("Could not get default output device UID for PID \(mainPID)")
@@ -947,25 +954,17 @@ class AudioTapManager: NSObject, ObservableObject {
 
         // ---------------------------------------------------------------------
         // Real-Time Audio IO Callback:
-        // Executed by CoreAudio on a dedicated real-time high-priority thread.
+        // Executed by CoreAudio on a dedicated real-time high-priority thread via a
+        // nonisolated @convention(c) function pointer (zero @MainActor checks, zero block ARC traffic).
         // ---------------------------------------------------------------------
         let control = TapControl(gain: volumeStore.get(mainPID), format: tapFormat)
         var procID: AudioDeviceIOProcID?
-        status = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, nil) { (_, inputData, _, outputData, _) in
-            let vol = control.gain
-            let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
-            let outputs = UnsafeMutableAudioBufferListPointer(outputData)
-
-            let hasActiveAudio = AudioDSP.processAudioBuffers(
-                inputs: inputs,
-                outputs: outputs,
-                format: control.format,
-                gain: vol
-            )
-            if hasActiveAudio {
-                control.recordActivity()
-            }
-        }
+        status = AudioDeviceCreateIOProcID(
+            aggID,
+            mySoundAudioDeviceIOProc,
+            Unmanaged.passUnretained(control).toOpaque(),
+            &procID
+        )
 
         // Start aggregate device audio playback
         if status == noErr, let proc = procID {
@@ -987,7 +986,9 @@ class AudioTapManager: NSObject, ObservableObject {
             if startStatus != noErr {
                 AppLogger.shared.log("AudioDeviceStart failed for PID \(mainPID) with status: \(startStatus)")
                 activeTaps.removeValue(forKey: mainPID)
-                _ = AudioDeviceDestroyIOProcID(aggID, proc)
+                withExtendedLifetime(control) {
+                    _ = AudioDeviceDestroyIOProcID(aggID, proc)
+                }
                 _ = AudioHardwareDestroyAggregateDevice(aggID)
                 _ = AudioHardwareDestroyProcessTap(tapID)
                 tapCreationBackoff[mainPID] = CFAbsoluteTimeGetCurrent()
@@ -995,7 +996,7 @@ class AudioTapManager: NSObject, ObservableObject {
                 AppLogger.shared.log("Successfully created and started process tap for main PID \(mainPID) (in: nonInterleaved=\(tapFormat.input.isNonInterleaved) ch=\(tapFormat.input.channelsPerFrame), out: nonInterleaved=\(tapFormat.output.isNonInterleaved) ch=\(tapFormat.output.channelsPerFrame))")
             }
         } else {
-            AppLogger.shared.log("AudioDeviceCreateIOProcIDWithBlock failed for PID \(mainPID) with status: \(status)")
+            AppLogger.shared.log("AudioDeviceCreateIOProcID failed for PID \(mainPID) with status: \(status)")
             _ = AudioHardwareDestroyAggregateDevice(aggID)
             _ = AudioHardwareDestroyProcessTap(tapID)
             tapCreationBackoff[mainPID] = CFAbsoluteTimeGetCurrent()
@@ -1016,8 +1017,11 @@ class AudioTapManager: NSObject, ObservableObject {
             return
         }
 
-        _ = AudioDeviceStop(state.aggregateID, state.procID)
-        _ = AudioDeviceDestroyIOProcID(state.aggregateID, state.procID)
+        // Keep `state.control` alive explicitly until CoreAudio confirms the IOProc is stopped and destroyed.
+        withExtendedLifetime(state.control) {
+            _ = AudioDeviceStop(state.aggregateID, state.procID)
+            _ = AudioDeviceDestroyIOProcID(state.aggregateID, state.procID)
+        }
         _ = AudioHardwareDestroyAggregateDevice(state.aggregateID)
         _ = AudioHardwareDestroyProcessTap(state.tapID)
 
@@ -1273,8 +1277,9 @@ class AudioTapManager: NSObject, ObservableObject {
             }
         }
 
-        // Unmute automatically when scrubbing above 0%, and mute when dragged cleanly to 0%
-        if clamped > 0.001 && lastAppliedSystemMute == true {
+        // Unmute automatically when scrubbing above 0% (even on a cold mute cache after device switch),
+        // and mute when dragged cleanly to 0%
+        if clamped > 0.001 && lastAppliedSystemMute != false {
             setSystemMute(false)
         } else if clamped <= 0.001 && lastAppliedSystemMute != true {
             setSystemMute(true)
@@ -1311,8 +1316,14 @@ class AudioTapManager: NSObject, ObservableObject {
 
     // MARK: - Process Tree Helpers
 
-    /// Iteratively lists all child process IDs spawned under a parent process (up to maxDepth levels).
-    private func getChildPIDs(parentPID: pid_t, maxDepth: Int = 8) -> Set<pid_t> {
+    /// Iteratively lists child process IDs spawned under a parent process (up to maxDepth levels),
+    /// stopping traversal at any distinct regular GUI application so launchers/terminals/IDEs
+    /// never capture independent GUI applications spawned from them.
+    private func getChildPIDs(
+        parentPID: pid_t,
+        regularAppPIDs: Set<pid_t>,
+        maxDepth: Int = 8
+    ) -> Set<pid_t> {
         var allPIDs = Set<pid_t>()
         var queue: [(pid: pid_t, depth: Int)] = [(parentPID, 0)]
         var visited: Set<pid_t> = [parentPID]
@@ -1332,6 +1343,9 @@ class AudioTapManager: NSObject, ObservableObject {
             let actualCount = min(count, Int(actualSize) / MemoryLayout<pid_t>.size)
             for i in 0..<actualCount {
                 let child = childPIDs[i]
+                if child != parentPID && regularAppPIDs.contains(child) {
+                    continue
+                }
                 if visited.insert(child).inserted {
                     allPIDs.insert(child)
                     queue.append((child, depth + 1))
@@ -1344,12 +1358,11 @@ class AudioTapManager: NSObject, ObservableObject {
     /// Finds all CoreAudio AudioObjectIDs associated with a target process.
     ///
     /// Matches against:
-    /// 1. Direct PID
-    /// 2. Responsible parent PID
-    /// 3. Child process tree
-    /// 4. Exact bundle ID, or dotted bundle-ID prefix ONLY for non-regular helper processes
-    ///    (prevents hijacking sibling regular apps such as Chrome vs Chrome Canary)
-    /// 5. Executable bundle directory containment (excluding distinct regular apps)
+    /// 1. Direct PID & responsible parent PID
+    /// 2. Non-regular child process tree (stopping at distinct regular GUI apps)
+    /// 3. Exact bundle ID, or forward dotted bundle-ID prefix ONLY for non-regular helper processes
+    ///    (prevents hijacking sibling regular apps such as Chrome vs Chrome Canary or shared vendor daemons)
+    /// 4. Executable bundle directory containment (excluding distinct regular apps and their helpers)
     private func getAudioObjectIDs(for targetPID: pid_t) -> [AudioObjectID] {
         let processIDs = readProcessObjectList()
         guard !processIDs.isEmpty else { return [] }
@@ -1362,19 +1375,23 @@ class AudioTapManager: NSObject, ObservableObject {
             Self.getResponsiblePID?(mainPID) ?? mainPID
         ]
 
-        var childPIDs = getChildPIDs(parentPID: targetPID)
-        childPIDs.formUnion(getChildPIDs(parentPID: mainPID))
+        // Pre-index running apps by PID before BFS so child traversal skips distinct regular apps
+        var runningAppIndex: [pid_t: NSRunningApplication] = [:]
+        var regularAppPIDs = Set<pid_t>()
+        for app in NSWorkspace.shared.runningApplications {
+            runningAppIndex[app.processIdentifier] = app
+            if app.activationPolicy == .regular {
+                regularAppPIDs.insert(app.processIdentifier)
+            }
+        }
 
-        let targetApp = NSRunningApplication(processIdentifier: mainPID) ?? NSRunningApplication(processIdentifier: targetPID)
+        var childPIDs = getChildPIDs(parentPID: targetPID, regularAppPIDs: regularAppPIDs)
+        childPIDs.formUnion(getChildPIDs(parentPID: mainPID, regularAppPIDs: regularAppPIDs))
+
+        let targetApp = runningAppIndex[mainPID] ?? runningAppIndex[targetPID]
         let targetBundleID = targetApp?.bundleIdentifier?.lowercased()
         let targetBundlePath = targetApp?.bundleURL?.standardized.path.lowercased()
         let targetBundleName = targetApp?.bundleURL?.deletingPathExtension().lastPathComponent.lowercased()
-
-        // Pre-index running apps by PID to avoid repeated NSRunningApplication lookups in the loop
-        var runningAppIndex: [pid_t: NSRunningApplication] = [:]
-        for app in NSWorkspace.shared.runningApplications {
-            runningAppIndex[app.processIdentifier] = app
-        }
 
         var matchingIDs: [AudioObjectID] = []
         for processID in processIDs {
@@ -1389,14 +1406,16 @@ class AudioTapManager: NSObject, ObservableObject {
                     && !pidsToMatch.contains(procRespPID)
                 let belongsToOtherRegularApp = isDistinctRegularApp || isOwnedByDistinctRegularApp
 
-                if pidsToMatch.contains(processPID) || pidsToMatch.contains(procRespPID) || childPIDs.contains(processPID) {
+                if pidsToMatch.contains(processPID) || pidsToMatch.contains(procRespPID) {
+                    matched = true
+                } else if !belongsToOtherRegularApp && childPIDs.contains(processPID) {
                     matched = true
                 } else if !belongsToOtherRegularApp,
                           let procBundleID = processApp?.bundleIdentifier?.lowercased(),
                           let targetBundleID = targetBundleID,
                           (procBundleID == targetBundleID
                            || (processApp?.activationPolicy != .regular
-                               && (procBundleID.hasPrefix(targetBundleID + ".") || targetBundleID.hasPrefix(procBundleID + ".")))) {
+                               && procBundleID.hasPrefix(targetBundleID + "."))) {
                     matched = true
                 } else if !belongsToOtherRegularApp,
                           let procPath = Self.getPath(for: processPID)?.lowercased() {

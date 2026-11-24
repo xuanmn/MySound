@@ -73,7 +73,7 @@ struct AudioOutputDevice: Identifiable, Hashable, Equatable, Sendable {
     /// Resolves an appropriate SF Symbol icon name based on transport type and device name.
     var iconName: String {
         let lower = name.lowercased()
-        if lower.contains("airpod max") {
+        if lower.contains("airpods max") || lower.contains("airpod max") {
             return "headphones"
         } else if lower.contains("airpod") {
             return "airpodspro"
@@ -90,7 +90,7 @@ struct AudioOutputDevice: Identifiable, Hashable, Equatable, Sendable {
         } else if transportType == .usb {
             return "hifispeaker.fill"
         } else if transportType == .builtIn {
-            if lower.contains("imac") || lower.contains("mac pro") || lower.contains("mac mini") || lower.contains("desktop") {
+            if lower.contains("imac") || lower.contains("mac pro") || lower.contains("mac mini") || lower.contains("mac studio") || lower.contains("desktop") {
                 return "desktopcomputer"
             }
             return "laptopcomputer"

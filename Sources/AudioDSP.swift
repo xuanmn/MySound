@@ -21,11 +21,21 @@ struct AudioStreamLayout: Sendable, Equatable {
         self.init(isNonInterleaved: nonInterleaved, channelsPerFrame: Int(asbd.mChannelsPerFrame))
     }
 
-    /// Returns `true` only when the stream is 32-bit floating-point Linear PCM.
+    /// Returns `true` only when the stream is native-endian, tightly packed, 1-frame-per-packet
+    /// 32-bit floating-point Linear PCM with at least one channel.
     static func isFloat32LinearPCM(_ asbd: AudioStreamBasicDescription) -> Bool {
-        asbd.mFormatID == kAudioFormatLinearPCM
-            && (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
-            && asbd.mBitsPerChannel == 32
+        guard asbd.mFormatID == kAudioFormatLinearPCM,
+              (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0,
+              (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) == 0,
+              asbd.mBitsPerChannel == 32,
+              asbd.mFramesPerPacket == 1,
+              asbd.mChannelsPerFrame > 0 else {
+            return false
+        }
+        let nonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let expectedBytesPerFrame: UInt32 = nonInterleaved ? 4 : (4 * asbd.mChannelsPerFrame)
+        return asbd.mBytesPerFrame == expectedBytesPerFrame
+            && asbd.mBytesPerPacket == expectedBytesPerFrame
     }
 }
 
@@ -85,8 +95,26 @@ enum AudioDSP {
         return maxVal > activityThreshold
     }
 
+    /// Resolves effective buffer interleaving from both format metadata and runtime `AudioBufferList` shape:
+    /// - A single buffer carrying >1 channels is unambiguously interleaved (`false`).
+    /// - Multiple 1-channel buffers are unambiguously non-interleaved (`true`).
+    @inline(__always)
+    private static func resolveNonInterleaved(
+        buffers: UnsafeMutableAudioBufferListPointer,
+        fallback: Bool
+    ) -> Bool {
+        if buffers.count == 1 && buffers[0].mNumberChannels > 1 {
+            return false
+        }
+        if buffers.count > 1 && buffers[0].mNumberChannels == 1 {
+            return true
+        }
+        return fallback
+    }
+
     /// Applies linear `gain` from `inputs` into `outputs` according to `format`,
     /// returning `true` if any input channel contained samples above `activityThreshold`.
+    /// Non-finite (`NaN`/`±inf`) or `<= 0` gain values safely silence outputs.
     @inline(__always)
     static func processAudioBuffers(
         inputs: UnsafeMutableAudioBufferListPointer,
@@ -100,17 +128,18 @@ enum AudioDSP {
             return false
         }
 
-        let inNonInterleaved = format.input.isNonInterleaved || (inputs.count > 1 && inputs[0].mNumberChannels == 1)
-        let outNonInterleaved = format.output.isNonInterleaved || (outputs.count > 1 && outputs[0].mNumberChannels == 1)
+        let safeGain: Float = (gain.isFinite && gain > 0) ? gain : 0
+        let inNonInterleaved = resolveNonInterleaved(buffers: inputs, fallback: format.input.isNonInterleaved)
+        let outNonInterleaved = resolveNonInterleaved(buffers: outputs, fallback: format.output.isNonInterleaved)
 
         if inNonInterleaved && outNonInterleaved {
-            return processNonInterleavedToNonInterleaved(inputs: inputs, outputs: outputs, gain: gain)
+            return processNonInterleavedToNonInterleaved(inputs: inputs, outputs: outputs, gain: safeGain)
         } else if !inNonInterleaved && !outNonInterleaved {
-            return processInterleavedToInterleaved(inputs: inputs, outputs: outputs, format: format, gain: gain)
+            return processInterleavedToInterleaved(inputs: inputs, outputs: outputs, format: format, gain: safeGain)
         } else if inNonInterleaved && !outNonInterleaved {
-            return processNonInterleavedToInterleaved(inputs: inputs, outputs: outputs, format: format, gain: gain)
+            return processNonInterleavedToInterleaved(inputs: inputs, outputs: outputs, format: format, gain: safeGain)
         } else {
-            return processInterleavedToNonInterleaved(inputs: inputs, outputs: outputs, format: format, gain: gain)
+            return processInterleavedToNonInterleaved(inputs: inputs, outputs: outputs, format: format, gain: safeGain)
         }
     }
 
@@ -456,4 +485,47 @@ enum AudioDSP {
 
         return hasActiveAudio
     }
+}
+
+// =============================================================================
+// MARK: - Real-Time CoreAudio C IOProc Entry Point
+// =============================================================================
+
+/// Top-level `nonisolated` C callback registered via `AudioDeviceCreateIOProcID`.
+///
+/// Using a `@convention(c)` function pointer instead of `AudioDeviceCreateIOProcIDWithBlock`:
+/// 1. Prevents Swift 6 from inferring `@MainActor` isolation on a closure created inside
+///    `@MainActor AudioTapManager`, avoiding a guaranteed `_swift_task_reportUnexpectedExecutor`
+///    `SIGTRAP` on CoreAudio's real-time audio thread.
+/// 2. Eliminates Objective-C block trampoline `_swift_retain`/`_swift_release` traffic on every
+///    real-time audio callback.
+///
+/// Lifetime invariant: `inClientData` carries an unretained pointer to `TapControl`, which is
+/// strongly held by `AudioTapManager.TapState` until after `AudioDeviceStop` and
+/// `AudioDeviceDestroyIOProcID` have returned synchronously.
+nonisolated func mySoundAudioDeviceIOProc(
+    _ inDevice: AudioObjectID,
+    _ inNow: UnsafePointer<AudioTimeStamp>,
+    _ inInputData: UnsafePointer<AudioBufferList>,
+    _ inInputTime: UnsafePointer<AudioTimeStamp>,
+    _ outOutputData: UnsafeMutablePointer<AudioBufferList>,
+    _ inOutputTime: UnsafePointer<AudioTimeStamp>,
+    _ inClientData: UnsafeMutableRawPointer?
+) -> OSStatus {
+    guard let clientData = inClientData else { return noErr }
+    let control = Unmanaged<TapControl>.fromOpaque(clientData).takeUnretainedValue()
+    let vol = control.gain
+    let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
+    let outputs = UnsafeMutableAudioBufferListPointer(outOutputData)
+
+    let hasActiveAudio = AudioDSP.processAudioBuffers(
+        inputs: inputs,
+        outputs: outputs,
+        format: control.format,
+        gain: vol
+    )
+    if hasActiveAudio {
+        control.recordActivity()
+    }
+    return noErr
 }

@@ -157,24 +157,37 @@ public struct ToolHandlers: Sendable {
     // MARK: - Tool 4: check_realtime_safety
     // =========================================================================
 
-    /// Strips nested `/* ... */` block comments, `//` line comments, and double-quoted string literals
-    /// from Swift/C source code while preserving newline line numbers.
+    /// Strips nested `/* ... */` block comments, `//` line comments, C `'...'` character literals,
+    /// and single/multi-line string literals while preserving Swift `\(...)` interpolated code
+    /// expressions and exact 1-based line alignment (including CRLF inputs).
     private static func stripCommentsAndStrings(from code: String) -> [String] {
+        enum LexMode {
+            case code
+            case string(multiline: Bool)
+            case interpolation(parentMultiline: Bool, parenDepth: Int)
+        }
+
         var resultLines: [String] = []
         var currentLine = ""
         let chars = Array(code)
         var i = 0
         var blockCommentDepth = 0
-        var inString = false
+        var inCharLiteral = false
+        var modeStack: [LexMode] = [.code]
 
         while i < chars.count {
             let c = chars[i]
             let next: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
+            let next2: Character? = (i + 2 < chars.count) ? chars[i + 2] : nil
 
             if c.isNewline {
                 resultLines.append(currentLine)
                 currentLine = ""
-                inString = false
+                inCharLiteral = false
+                // Unterminated single-line string resets at newline; multi-line """ strings continue
+                if case .string(let multiline) = modeStack.last, !multiline {
+                    modeStack.removeLast()
+                }
                 i += 1
                 continue
             }
@@ -192,11 +205,11 @@ public struct ToolHandlers: Sendable {
                 continue
             }
 
-            if inString {
+            if inCharLiteral {
                 if c == "\\" && next != nil {
                     i += 2
-                } else if c == "\"" {
-                    inString = false
+                } else if c == "'" {
+                    inCharLiteral = false
                     currentLine.append(" ")
                     i += 1
                 } else {
@@ -205,30 +218,81 @@ public struct ToolHandlers: Sendable {
                 continue
             }
 
-            if c == "/" && next == "/" {
-                // Skip to end of line
-                while i < chars.count && !chars[i].isNewline {
+            switch modeStack.last ?? .code {
+            case .string(let multiline):
+                if c == "\\" && next == "(" {
+                    // Preserve Swift string interpolation contents as executable code
+                    currentLine.append(" ")
+                    modeStack.append(.interpolation(parentMultiline: multiline, parenDepth: 1))
+                    i += 2
+                } else if c == "\\" && next != nil {
+                    i += 2
+                } else if multiline && c == "\"" && next == "\"" && next2 == "\"" {
+                    modeStack.removeLast()
+                    currentLine.append(" ")
+                    i += 3
+                } else if !multiline && c == "\"" {
+                    modeStack.removeLast()
+                    currentLine.append(" ")
+                    i += 1
+                } else {
                     i += 1
                 }
-                continue
-            }
 
-            if c == "/" && next == "*" {
-                blockCommentDepth = 1
-                currentLine.append(" ")
-                i += 2
-                continue
-            }
+            case .code, .interpolation:
+                if c == "/" && next == "/" {
+                    while i < chars.count && !chars[i].isNewline {
+                        i += 1
+                    }
+                    continue
+                }
+                if c == "/" && next == "*" {
+                    blockCommentDepth = 1
+                    currentLine.append(" ")
+                    i += 2
+                    continue
+                }
+                if c == "'" {
+                    inCharLiteral = true
+                    currentLine.append(" ")
+                    i += 1
+                    continue
+                }
+                if c == "\"" {
+                    if next == "\"" && next2 == "\"" {
+                        modeStack.append(.string(multiline: true))
+                        currentLine.append(" ")
+                        i += 3
+                    } else {
+                        modeStack.append(.string(multiline: false))
+                        currentLine.append(" ")
+                        i += 1
+                    }
+                    continue
+                }
 
-            if c == "\"" {
-                inString = true
-                currentLine.append(" ")
+                if case .interpolation(let parentMultiline, let depth) = modeStack.last {
+                    if c == "(" {
+                        modeStack[modeStack.count - 1] = .interpolation(parentMultiline: parentMultiline, parenDepth: depth + 1)
+                        currentLine.append(c)
+                        i += 1
+                        continue
+                    } else if c == ")" {
+                        if depth == 1 {
+                            modeStack.removeLast()
+                            currentLine.append(" ")
+                        } else {
+                            modeStack[modeStack.count - 1] = .interpolation(parentMultiline: parentMultiline, parenDepth: depth - 1)
+                            currentLine.append(c)
+                        }
+                        i += 1
+                        continue
+                    }
+                }
+
+                currentLine.append(c)
                 i += 1
-                continue
             }
-
-            currentLine.append(c)
-            i += 1
         }
         resultLines.append(currentLine)
         return resultLines
@@ -282,7 +346,7 @@ public struct ToolHandlers: Sendable {
             return .text("Error: Missing or empty 'code' parameter to audit.", isError: true)
         }
 
-        let rawLines = code.components(separatedBy: .newlines)
+        let rawLines = code.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
         let strippedLines = stripCommentsAndStrings(from: code)
         var violations: [(lineNum: Int, lineText: String, rule: SafetyRule)] = []
 

@@ -2,16 +2,16 @@
 
 ## 1. Tech Stack & Runtimes
 
-- **Language & Runtime:** Swift 5.9+ (compiled natively targeting macOS 14.2+ Sonoma & macOS 15.0+ Sequoia; Apple Silicon `arm64`).
+- **Language & Runtime:** Swift 6 (`-swift-version 6 -strict-concurrency=complete`, compiled natively targeting macOS 14.2+ Sonoma & macOS 15.0+ Sequoia; Apple Silicon `arm64`).
 - **Core Frameworks & APIs:**
   - `SwiftUI`: Menu bar popover window interface (`MenuBarExtra` with `.window` style).
-  - `AppKit` / `Cocoa`: macOS lifecycle, `NSWorkspace` notifications (app launch/termination), `NSImage` icon caching.
-  - `CoreAudio`: macOS 14.2+ Process Taps private SPI (`CATapDescription`, `AudioHardwareCreateProcessTap`, `AudioHardwareCreateAggregateDevice`), Audio HAL listeners, dynamic aggregate output switching.
-  - `Accelerate` (`vDSP`): Real-time SIMD audio buffer volume gain multiplication.
+  - `AppKit` / `Cocoa`: macOS lifecycle, `NSWorkspace` notifications (app launch/termination/wake), `NSImage` icon caching.
+  - `CoreAudio` / `AudioToolbox`: macOS 14.2+ CoreAudio Process Taps (`CATapDescription`, `AudioHardwareCreateProcessTap`, `AudioHardwareCreateAggregateDevice`), Audio HAL listeners, dynamic aggregate output switching, `VirtualMainVolume` master control.
+  - `Accelerate` (`vDSP`): Real-time SIMD audio buffer volume gain scaling and channel layout processing.
   - `ServiceManagement`: Native background login item management via `SMAppService`.
   - `Combine` / `Foundation`: Reactive state management (`ObservableObject`, `@Published`), ephemeral `URLSession` for un-cached update checks.
 - **Dependency Management:** Zero external dependencies (no SPM, CocoaPods, or Carthage). All linking is against native macOS system SDK frameworks via `swiftc`.
-- **Build & Distribution Tooling:** Standalone Bash scripts (`build.sh`, `install.sh`) leveraging `swiftc`, `codesign`, `hdiutil`, `zip`, and `xcrun notarytool`.
+- **Build & Distribution Tooling:** Standalone Bash scripts (`build.sh`, `install.sh`) leveraging `swiftc`, `codesign`, `diskutil`/`hdiutil`, `ditto`, `plutil`, and `xcrun notarytool`.
 
 ---
 
@@ -44,7 +44,7 @@ killall MySound 2>/dev/null || true
 ### Testing & Verification
 ```bash
 # Run unit test suite (use -Onone so assert() statements are evaluated)
-swiftc -Onone -swift-version 6 -strict-concurrency=complete -import-objc-header Sources/RTAtomics.h -o build/test_runner Sources/AppLogger.swift Sources/AudioDSP.swift Sources/VolumeStore.swift Sources/AudioOutputDevice.swift Sources/UpdateManager.swift Tools/test_runner.swift && ./build/test_runner
+swiftc -Onone -swift-version 6 -strict-concurrency=complete -import-objc-header Sources/RTAtomics.h -o build/test_runner Sources/AppLogger.swift Sources/AudioDSP.swift Sources/VolumeStore.swift Sources/AudioOutputDevice.swift Sources/AudioTapManager.swift Sources/VolumeControlView.swift Sources/UpdateManager.swift Tools/test_runner.swift && ./build/test_runner
 ```
 
 ### Debugging & Diagnostics
@@ -53,7 +53,8 @@ swiftc -Onone -swift-version 6 -strict-concurrency=complete -import-objc-header 
 tail -f ~/Library/Logs/MySound.log
 
 # Verify code signature & active entitlements on the compiled bundle
-codesign -d --entitlements :- build/MySound.app
+codesign --verify --deep --strict build/MySound.app
+codesign -d --entitlements - --xml build/MySound.app
 ```
 
 ---
@@ -71,12 +72,14 @@ MySound/
 ├── Resources/               # Application icons (.icns, .png) and assets
 └── Sources/
     ├── App.swift            # Main entry point (@main MySoundApp); menu bar extra popover setup & NSApplicationDelegateAdaptor for clean shutdown
-    ├── AppLogger.swift      # Lightweight file logger to ~/Library/Logs/MySound.log with rotation
-    ├── AudioOutputDevice.swift # Hardware audio output device model (AudioDeviceID, name, UID)
-    ├── AudioTapManager.swift# CoreAudio engine: private SPI process taps, vDSP scaling, device routing
-    ├── VolumeStore.swift    # Thread-safe lock-protected volume store & audio activity tracker
-    ├── VolumeControlView.swift # SwiftUI UI: AppManager (active audio polling), master & per-app sliders, output picker
-    └── UpdateManager.swift  # Auto-updater: GitHub Releases API & version.json fetching, background DMG/ZIP extraction & relaunch
+    ├── AppLogger.swift      # Lightweight async file logger to ~/Library/Logs/MySound.log with rotation
+    ├── AudioDSP.swift       # Pure real-time Float32 SIMD audio buffer processor & C IOProc callback
+    ├── AudioOutputDevice.swift # Hardware audio output device model (AudioDeviceID, name, UID, icon)
+    ├── AudioTapManager.swift# CoreAudio engine: Process Taps, HAL lifecycle recovery, device routing & master volume/mute
+    ├── RTAtomics.h          # C11/Clang relaxed atomic load/store helpers bridged into TapControl
+    ├── VolumeStore.swift    # OSAllocatedUnfairLock volume store, activity tracker & atomic TapControl
+    ├── VolumeControlView.swift # SwiftUI UI: AppManager (off-main discovery), master & per-app sliders, output picker
+    └── UpdateManager.swift  # Auto-updater: version.json & GitHub Releases fetching, verified ZIP extraction & relaunch
 ```
 
 ### Core Architecture Flow
@@ -96,11 +99,12 @@ MySound/
 
 - **Swift Concurrency & Actor Isolation:**
   - UI updates and `@Published` properties MUST be executed on `@MainActor`.
-  - Non-isolated state shared across threads must conform to `Sendable` or `@unchecked Sendable` with explicit lock synchronization (e.g., `VolumeStore` using `os_unfair_lock`).
-- **Real-Time Audio Safety Rules (`AudioTapManager.swift`):**
+  - Non-isolated state shared across threads must conform to `Sendable` or `@unchecked Sendable` with explicit lock synchronization (e.g., `VolumeStore` and `AudioActivityTracker` using `OSAllocatedUnfairLock`).
+  - Never capture `@MainActor` context inside non-`@Sendable` background work items or CoreAudio C/Obj-C callbacks (use `Task.detached` and `@convention(c)` `AudioDeviceCreateIOProcID`).
+- **Real-Time Audio Safety Rules (`AudioTapManager.swift`, `AudioDSP.swift`):**
   - The CoreAudio IO callback runs on a high-priority real-time thread.
-  - **NEVER** allocate memory (`malloc`, Swift `Array`/`String` copies), call Objective-C runtime methods, invoke Swift actor hops, or perform blocking locks in the audio callback.
-  - Use `TapControl` for lock-free per-tap gain and activity reads/writes in the audio callback, and `VolumeStore` (`os_unfair_lock`) for thread-safe state synchronization.
+  - **NEVER** allocate memory (`malloc`, Swift `Array`/`String` copies), call Objective-C runtime methods, invoke Swift actor hops, log, or acquire locks in the audio callback.
+  - Use `TapControl` (`RTAtomics.h` relaxed atomics) for lock-free per-tap gain and activity reads/writes in the audio callback, and `VolumeStore` (`OSAllocatedUnfairLock`) for non-RT thread-safe state synchronization.
 - **Error Handling & Resilience:**
   - Check CoreAudio `OSStatus` codes explicitly; log failures via `AppLogger.shared.log(...)` and provide graceful fallbacks.
   - In `UpdateManager.swift`, try unmetered static `version.json` first before falling back to rate-limited GitHub REST API.

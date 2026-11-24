@@ -1,28 +1,8 @@
 import Foundation
 import CoreAudio
 
-// Test harness for MySound core engine, DSP layouts, thread safety, and update validation
-
-func testDictionaryCleanupSafety() {
-    print("[TEST] testDictionaryCleanupSafety...")
-    var activeTaps: [pid_t: UInt32] = [
-        1001: 42,
-        1002: 42,
-        1003: 99
-    ]
-
-    let targetTapID: UInt32 = 42
-    let keysToRemove = activeTaps.filter { $0.value == targetTapID }.map(\.key)
-    for key in keysToRemove {
-        activeTaps.removeValue(forKey: key)
-    }
-
-    assert(activeTaps[1001] == nil, "PID 1001 should be removed")
-    assert(activeTaps[1002] == nil, "PID 1002 should be removed")
-    assert(activeTaps[1003] == 99, "PID 1003 should remain untouched")
-    assert(activeTaps.count == 1, "Only 1 item should remain")
-    print("  ✅ Passed testDictionaryCleanupSafety")
-}
+// Test harness for MySound core engine, DSP layouts, off-main Swift 6 concurrency safety,
+// thread safety, device icons, and updater validation.
 
 func testVolumeStoreLocking() {
     print("[TEST] testVolumeStoreLocking...")
@@ -145,20 +125,124 @@ func withAudioBufferList(
 func testAudioDSPAllLayouts() {
     print("[TEST] testAudioDSPAllLayouts...")
 
-    // 1. Float32 Linear PCM format check
-    var floatASBD = AudioStreamBasicDescription(
+    // 1. Strict Float32 Linear PCM ASBD validation
+    let validNI = AudioStreamBasicDescription(
         mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM,
         mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
         mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0
     )
-    assert(AudioStreamLayout.isFloat32LinearPCM(floatASBD), "Float32 PCM must pass validation")
-    floatASBD.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked
-    floatASBD.mBitsPerChannel = 16
-    assert(!AudioStreamLayout.isFloat32LinearPCM(floatASBD), "Int16 PCM must be rejected")
+    assert(AudioStreamLayout.isFloat32LinearPCM(validNI), "Valid non-interleaved Float32 PCM must pass")
 
-    // 2. Non-interleaved stereo -> Interleaved stereo (e.g., process tap -> interleaved output)
+    let validInterleaved = AudioStreamBasicDescription(
+        mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+        mBytesPerPacket: 8, mFramesPerPacket: 1, mBytesPerFrame: 8, mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0
+    )
+    assert(AudioStreamLayout.isFloat32LinearPCM(validInterleaved), "Valid interleaved Float32 PCM must pass")
+
+    var badInt16 = validInterleaved
+    badInt16.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked
+    badInt16.mBitsPerChannel = 16
+    assert(!AudioStreamLayout.isFloat32LinearPCM(badInt16), "Int16 PCM must be rejected")
+
+    var badBigEndian = validNI
+    badBigEndian.mFormatFlags |= kAudioFormatFlagIsBigEndian
+    assert(!AudioStreamLayout.isFloat32LinearPCM(badBigEndian), "Big-endian Float32 must be rejected")
+
+    var badPadded = validInterleaved
+    badPadded.mBytesPerFrame = 12
+    assert(!AudioStreamLayout.isFloat32LinearPCM(badPadded), "Unpacked/padded Float32 must be rejected")
+
+    var badZeroCh = validNI
+    badZeroCh.mChannelsPerFrame = 0
+    assert(!AudioStreamLayout.isFloat32LinearPCM(badZeroCh), "Zero-channel ASBD must be rejected")
+
+    // 2. Case 1: Non-interleaved stereo -> Non-interleaved stereo + trailing channel zeroing + mono dup
     var inL: [Float] = [1.0, 0.5, -0.5, 0.25]
     var inR: [Float] = [0.4, -0.8, 0.2, 0.0]
+    var niOut0: [Float] = [9, 9, 9, 9]
+    var niOut1: [Float] = [9, 9, 9, 9]
+    var niOut2: [Float] = [9, 9, 9, 9]
+    inL.withUnsafeMutableBufferPointer { lPtr in
+        inR.withUnsafeMutableBufferPointer { rPtr in
+            niOut0.withUnsafeMutableBufferPointer { o0 in
+                niOut1.withUnsafeMutableBufferPointer { o1 in
+                    niOut2.withUnsafeMutableBufferPointer { o2 in
+                        let inBufs = [
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: lPtr.baseAddress),
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: rPtr.baseAddress)
+                        ]
+                        let outBufs = [
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: o0.baseAddress),
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: o1.baseAddress),
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: o2.baseAddress)
+                        ]
+                        withAudioBufferList(buffers: inBufs) { inputs in
+                            withAudioBufferList(buffers: outBufs) { outputs in
+                                let active = AudioDSP.processAudioBuffers(inputs: inputs, outputs: outputs, format: .defaultNonInterleavedStereo, gain: 0.5)
+                                assert(active, "NI->NI active check failed")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(abs(niOut0[0] - 0.5) < 0.0001 && abs(niOut1[1] - (-0.4)) < 0.0001, "NI->NI sample mismatch")
+    assert(niOut2 == [0, 0, 0, 0], "NI->NI trailing channel must be zeroed")
+
+    // Mono non-interleaved -> Stereo non-interleaved duplication
+    niOut0 = [9, 9, 9, 9]
+    niOut1 = [9, 9, 9, 9]
+    inL.withUnsafeMutableBufferPointer { lPtr in
+        niOut0.withUnsafeMutableBufferPointer { o0 in
+            niOut1.withUnsafeMutableBufferPointer { o1 in
+                let inBufs = [AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: lPtr.baseAddress)]
+                let outBufs = [
+                    AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: o0.baseAddress),
+                    AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: o1.baseAddress)
+                ]
+                withAudioBufferList(buffers: inBufs) { inputs in
+                    withAudioBufferList(buffers: outBufs) { outputs in
+                        _ = AudioDSP.processAudioBuffers(inputs: inputs, outputs: outputs, format: .defaultNonInterleavedStereo, gain: 0.5)
+                    }
+                }
+            }
+        }
+    }
+    assert(niOut0 == niOut1 && abs(niOut1[0] - 0.5) < 0.0001, "Mono NI must duplicate cleanly to L and R")
+
+    // 3. Case 2: Interleaved stereo -> Interleaved stereo AND Interleaved stereo -> Interleaved 4-ch
+    var interleavedIn: [Float] = [0.8, -0.4, 0.2, 0.6]
+    var interleavedOut2: [Float] = [9, 9, 9, 9]
+    var interleavedOut4: [Float] = [9, 9, 9, 9, 9, 9, 9, 9]
+    let iToIFormat = AudioTapFormat(
+        input: AudioStreamLayout(isNonInterleaved: false, channelsPerFrame: 2),
+        output: AudioStreamLayout(isNonInterleaved: false, channelsPerFrame: 2)
+    )
+    interleavedIn.withUnsafeMutableBufferPointer { inPtr in
+        interleavedOut2.withUnsafeMutableBufferPointer { o2 in
+            interleavedOut4.withUnsafeMutableBufferPointer { o4 in
+                let inBufs = [AudioBuffer(mNumberChannels: 2, mDataByteSize: 16, mData: inPtr.baseAddress)]
+                let out2Bufs = [AudioBuffer(mNumberChannels: 2, mDataByteSize: 16, mData: o2.baseAddress)]
+                let out4Bufs = [AudioBuffer(mNumberChannels: 4, mDataByteSize: 32, mData: o4.baseAddress)]
+                withAudioBufferList(buffers: inBufs) { inputs in
+                    withAudioBufferList(buffers: out2Bufs) { outputs in
+                        // Also test asymmetric runtime override: format says NI, runtime buffer says interleaved 2-ch
+                        let active = AudioDSP.processAudioBuffers(inputs: inputs, outputs: outputs, format: .defaultNonInterleavedStereo, gain: 0.5)
+                        assert(active, "I->I override active check failed")
+                    }
+                    withAudioBufferList(buffers: out4Bufs) { outputs in
+                        _ = AudioDSP.processAudioBuffers(inputs: inputs, outputs: outputs, format: iToIFormat, gain: 0.5)
+                    }
+                }
+            }
+        }
+    }
+    assert(abs(interleavedOut2[0] - 0.4) < 0.0001 && abs(interleavedOut2[1] - (-0.2)) < 0.0001 && abs(interleavedOut2[3] - 0.3) < 0.0001, "I->I 2-ch mismatch")
+    assert(abs(interleavedOut4[0] - 0.4) < 0.0001 && abs(interleavedOut4[1] - (-0.2)) < 0.0001 && interleavedOut4[2] == 0 && interleavedOut4[3] == 0 && interleavedOut4[6] == 0 && interleavedOut4[7] == 0, "I->I 4-ch trailing channels must be zeroed")
+
+    // 4. Case 3: Non-interleaved stereo -> Interleaved stereo
     var outInterleaved: [Float] = [9, 9, 9, 9, 9, 9, 9, 9]
     let niToIFormat = AudioTapFormat(
         input: AudioStreamLayout(isNonInterleaved: true, channelsPerFrame: 2),
@@ -171,9 +255,7 @@ func testAudioDSPAllLayouts() {
                     AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(lPtr.count * 4), mData: lPtr.baseAddress),
                     AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(rPtr.count * 4), mData: rPtr.baseAddress)
                 ]
-                let outBufs = [
-                    AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(oPtr.count * 4), mData: oPtr.baseAddress)
-                ]
+                let outBufs = [AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(oPtr.count * 4), mData: oPtr.baseAddress)]
                 withAudioBufferList(buffers: inBufs) { inputs in
                     withAudioBufferList(buffers: outBufs) { outputs in
                         let active = AudioDSP.processAudioBuffers(inputs: inputs, outputs: outputs, format: niToIFormat, gain: 0.5)
@@ -185,11 +267,10 @@ func testAudioDSPAllLayouts() {
     }
     let expectedInterleaved: [Float] = [0.5, 0.2, 0.25, -0.4, -0.25, 0.1, 0.125, 0.0]
     for i in 0..<expectedInterleaved.count {
-        assert(abs(outInterleaved[i] - expectedInterleaved[i]) < 0.0001, "NI->I sample \(i) mismatch: \(outInterleaved[i]) vs \(expectedInterleaved[i])")
+        assert(abs(outInterleaved[i] - expectedInterleaved[i]) < 0.0001, "NI->I sample \(i) mismatch")
     }
 
-    // 3. Interleaved stereo -> Non-interleaved 4-channel USB interface (channels 2 & 3 zeroed)
-    var interleavedIn: [Float] = [0.8, -0.4, 0.2, 0.6]
+    // 5. Case 4: Interleaved stereo -> Non-interleaved 4-channel USB interface
     var outCh0: [Float] = [9, 9]
     var outCh1: [Float] = [9, 9]
     var outCh2: [Float] = [9, 9]
@@ -205,10 +286,10 @@ func testAudioDSPAllLayouts() {
                     outCh3.withUnsafeMutableBufferPointer { c3 in
                         let inBufs = [AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(inPtr.count * 4), mData: inPtr.baseAddress)]
                         let outBufs = [
-                            AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(c0.count * 4), mData: c0.baseAddress),
-                            AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(c1.count * 4), mData: c1.baseAddress),
-                            AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(c2.count * 4), mData: c2.baseAddress),
-                            AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(c3.count * 4), mData: c3.baseAddress)
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: c0.baseAddress),
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: c1.baseAddress),
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: c2.baseAddress),
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: c3.baseAddress)
                         ]
                         withAudioBufferList(buffers: inBufs) { inputs in
                             withAudioBufferList(buffers: outBufs) { outputs in
@@ -225,7 +306,7 @@ func testAudioDSPAllLayouts() {
     assert(abs(outCh1[0] - (-0.2)) < 0.0001 && abs(outCh1[1] - 0.3) < 0.0001, "Ch1 mismatch")
     assert(outCh2 == [0, 0] && outCh3 == [0, 0], "Trailing channels 2 & 3 must be zeroed")
 
-    // 4. Stereo -> Mono downmix (L+R)*0.5*gain
+    // 6. Stereo -> Mono downmix (L+R)*0.5*gain
     var outMono: [Float] = [9, 9, 9, 9]
     let stereoToMono = AudioTapFormat(
         input: AudioStreamLayout(isNonInterleaved: true, channelsPerFrame: 2),
@@ -235,10 +316,10 @@ func testAudioDSPAllLayouts() {
         inR.withUnsafeMutableBufferPointer { rPtr in
             outMono.withUnsafeMutableBufferPointer { mPtr in
                 let inBufs = [
-                    AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(lPtr.count * 4), mData: lPtr.baseAddress),
-                    AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(rPtr.count * 4), mData: rPtr.baseAddress)
+                    AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: lPtr.baseAddress),
+                    AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: rPtr.baseAddress)
                 ]
-                let outBufs = [AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(mPtr.count * 4), mData: mPtr.baseAddress)]
+                let outBufs = [AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: mPtr.baseAddress)]
                 withAudioBufferList(buffers: inBufs) { inputs in
                     withAudioBufferList(buffers: outBufs) { outputs in
                         _ = AudioDSP.processAudioBuffers(inputs: inputs, outputs: outputs, format: stereoToMono, gain: 0.5)
@@ -247,14 +328,30 @@ func testAudioDSPAllLayouts() {
             }
         }
     }
-    // Frame 0: (1.0 + 0.4) * 0.25 = 0.35; Frame 1: (0.5 - 0.8) * 0.25 = -0.075
     assert(abs(outMono[0] - 0.35) < 0.0001 && abs(outMono[1] - (-0.075)) < 0.0001, "Mono downmix mismatch")
 
-    // 5. Muted gain zeroes outputs even with loud input, and nil input zeroes output
-    var outMuted: [Float] = [1, 2, 3, 4]
-    outMuted.withUnsafeMutableBufferPointer { mPtr in
+    // 7. Muted gain (0.0), non-finite gains (NaN / +infinity), and nil input zeroing
+    for badGain in [Float(0.0), Float.nan, Float.infinity, -Float.infinity] {
+        var outBufData: [Float] = [1, 2, 3, 4]
+        inL.withUnsafeMutableBufferPointer { lPtr in
+            outBufData.withUnsafeMutableBufferPointer { oPtr in
+                let inBufs = [AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: lPtr.baseAddress)]
+                let outBufs = [AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: oPtr.baseAddress)]
+                withAudioBufferList(buffers: inBufs) { inputs in
+                    withAudioBufferList(buffers: outBufs) { outputs in
+                        let active = AudioDSP.processAudioBuffers(inputs: inputs, outputs: outputs, format: .defaultNonInterleavedStereo, gain: badGain)
+                        assert(active, "Loud input with gain \(badGain) must still detect input audio activity")
+                    }
+                }
+            }
+        }
+        assert(outBufData == [0, 0, 0, 0], "Gain \(badGain) must safely silence output buffer")
+    }
+
+    var outNilInput: [Float] = [1, 2, 3, 4]
+    outNilInput.withUnsafeMutableBufferPointer { mPtr in
         let inBufs = [AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: nil)]
-        let outBufs = [AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(mPtr.count * 4), mData: mPtr.baseAddress)]
+        let outBufs = [AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: mPtr.baseAddress)]
         withAudioBufferList(buffers: inBufs) { inputs in
             withAudioBufferList(buffers: outBufs) { outputs in
                 let active = AudioDSP.processAudioBuffers(inputs: inputs, outputs: outputs, format: .defaultNonInterleavedStereo, gain: 0.5)
@@ -262,9 +359,83 @@ func testAudioDSPAllLayouts() {
             }
         }
     }
-    assert(outMuted == [0, 0, 0, 0], "Nil input buffer must zero output buffer")
+    assert(outNilInput == [0, 0, 0, 0], "Nil input buffer must zero output buffer")
 
     print("  ✅ Passed testAudioDSPAllLayouts")
+}
+
+/// Regression test for Swift 6 off-main executor checks (Critical #1 & #2):
+/// Executes `mySoundAudioDeviceIOProc` and `AppManager.discoverAudioApps` on non-main threads
+/// to guarantee neither triggers `_swift_task_reportUnexpectedExecutor` (`SIGTRAP`).
+func testOffMainRuntimeConcurrencySafety() {
+    print("[TEST] testOffMainRuntimeConcurrencySafety...")
+    let control = TapControl(gain: 0.5, format: .defaultNonInterleavedStereo)
+    let group = DispatchGroup()
+
+    // 1. Run the real C IOProc callback on a high-priority background thread (simulating CoreAudio RT thread)
+    group.enter()
+    DispatchQueue.global(qos: .userInteractive).async {
+        var inL: [Float] = [0.8, -0.4]
+        var inR: [Float] = [0.2, 0.6]
+        var outL: [Float] = [0, 0]
+        var outR: [Float] = [0, 0]
+        var ts = AudioTimeStamp()
+
+        inL.withUnsafeMutableBufferPointer { il in
+            inR.withUnsafeMutableBufferPointer { ir in
+                outL.withUnsafeMutableBufferPointer { ol in
+                    outR.withUnsafeMutableBufferPointer { or in
+                        let inBufs = [
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: il.baseAddress),
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: ir.baseAddress)
+                        ]
+                        let outBufs = [
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: ol.baseAddress),
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: or.baseAddress)
+                        ]
+                        withAudioBufferList(buffers: inBufs) { inputs in
+                            withAudioBufferList(buffers: outBufs) { outputs in
+                                let status = withExtendedLifetime(control) {
+                                    mySoundAudioDeviceIOProc(
+                                        0,
+                                        &ts,
+                                        inputs.unsafePointer,
+                                        &ts,
+                                        outputs.unsafeMutablePointer,
+                                        &ts,
+                                        Unmanaged.passUnretained(control).toOpaque()
+                                    )
+                                }
+                                assert(status == noErr, "C IOProc must return noErr")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert(abs(outL[0] - 0.4) < 0.0001 && abs(outR[1] - 0.3) < 0.0001, "Off-main C IOProc output mismatch")
+        assert(control.isAudioActive(window: 1.0), "Off-main C IOProc must record activity")
+        group.leave()
+    }
+
+    // 2. Run AppManager off-main discovery on a background utility thread
+    group.enter()
+    DispatchQueue.global(qos: .utility).async {
+        let snapshots = AppManager.discoverAudioApps(priorVolumes: [:])
+        assert(snapshots.count >= 0, "Off-main discoverAudioApps must complete without trapping")
+        group.leave()
+    }
+
+    group.wait()
+
+    // 3. Verify TCC permission error classification helper
+    assert(AudioTapManager.isPermissionError(OSStatus(kAudioHardwareIllegalOperationError)))
+    assert(AudioTapManager.isPermissionError(1701737535))
+    assert(AudioTapManager.isPermissionError(-66753))
+    assert(!AudioTapManager.isPermissionError(noErr))
+    assert(!AudioTapManager.isPermissionError(OSStatus(kAudioHardwareBadDeviceError)))
+
+    print("  ✅ Passed testOffMainRuntimeConcurrencySafety")
 }
 
 func testAudioOutputDeviceIconsAndTransport() {
@@ -278,14 +449,17 @@ func testAudioOutputDeviceIconsAndTransport() {
     let airpods = AudioOutputDevice(id: 1, name: "User's AirPods Pro", uid: "bt-1", transportType: .bluetooth)
     assert(airpods.iconName == "airpodspro", "AirPods Pro should resolve to airpodspro icon")
 
-    let airpodsMax = AudioOutputDevice(id: 2, name: "AirPod Max", uid: "bt-2", transportType: .bluetooth)
-    assert(airpodsMax.iconName == "headphones", "AirPod Max should resolve to headphones icon")
+    let airpodsMax = AudioOutputDevice(id: 2, name: "Xuan's AirPods Max", uid: "bt-2", transportType: .bluetooth)
+    assert(airpodsMax.iconName == "headphones", "AirPods Max should resolve to headphones icon")
 
     let macbookSpeakers = AudioOutputDevice(id: 3, name: "MacBook Pro Speakers", uid: "builtin-1", transportType: .builtIn)
     assert(macbookSpeakers.iconName == "laptopcomputer", "MacBook speakers should resolve to laptopcomputer icon")
 
     let macMiniSpeakers = AudioOutputDevice(id: 4, name: "Mac mini Speakers", uid: "builtin-2", transportType: .builtIn)
     assert(macMiniSpeakers.iconName == "desktopcomputer", "Mac mini speakers should resolve to desktopcomputer icon")
+
+    let macStudioSpeakers = AudioOutputDevice(id: 5, name: "Mac Studio Speakers", uid: "builtin-3", transportType: .builtIn)
+    assert(macStudioSpeakers.iconName == "desktopcomputer", "Mac Studio speakers should resolve to desktopcomputer icon")
     print("  ✅ Passed testAudioOutputDeviceIconsAndTransport")
 }
 
@@ -296,14 +470,17 @@ func testUpdateVersionAndURLValidation() {
     assert(!UpdateManager.isVersionNewer(newVersion: "2.0", currentVersion: "2.0.0"), "2.0 == 2.0.0")
     assert(!UpdateManager.isVersionNewer(newVersion: "1.8.0", currentVersion: "2.0.0"), "1.8.0 < 2.0.0")
 
-    // SemVer 2.0.0 prerelease & build metadata checks
+    // SemVer 2.0.0 prerelease, build metadata & malformed string rejection
     assert(!UpdateManager.isVersionNewer(newVersion: "2.0.0-beta.1", currentVersion: "2.0.0"), "Prerelease must not be newer than stable release")
     assert(UpdateManager.isVersionNewer(newVersion: "2.0.0", currentVersion: "2.0.0-beta.1"), "Stable release must be newer than prerelease")
     assert(UpdateManager.isVersionNewer(newVersion: "2.0.0-beta.10", currentVersion: "2.0.0-beta.2"), "Numeric prerelease identifiers compare numerically")
     assert(UpdateManager.isVersionNewer(newVersion: "2.0.0-rc.1", currentVersion: "2.0.0-beta.9"), "rc > beta")
     assert(!UpdateManager.isVersionNewer(newVersion: "2.0.0+build.42", currentVersion: "2.0.0"), "Build metadata must not affect precedence")
+    assert(!UpdateManager.isVersionNewer(newVersion: "2..0", currentVersion: "1.0.0"), "Malformed empty core segment must be rejected")
+    assert(!UpdateManager.isVersionNewer(newVersion: "2.0.0-beta..1", currentVersion: "2.0.0-alpha.1"), "Malformed empty prerelease segment must be rejected")
+    assert(!UpdateManager.isVersionNewer(newVersion: "2.0.0-1", currentVersion: "2.0.0-+1"), "Signed +1 is non-numeric and therefore higher precedence than numeric 1")
 
-    // Trusted HTTPS update URL validation
+    // Trusted HTTPS update URL validation (including traversal rejection)
     assert(UpdateManager.isTrustedUpdateURL(URL(string: "https://github.com/xuanmn/MySound/releases/latest/download/MySound.zip")!))
     assert(UpdateManager.isTrustedUpdateURL(URL(string: "https://objects.githubusercontent.com/github-production-release-asset/MySound.zip")!))
     assert(!UpdateManager.isTrustedUpdateURL(URL(string: "http://github.com/xuanmn/MySound/releases/latest/download/MySound.zip")!))
@@ -317,13 +494,13 @@ func testUpdateVersionAndURLValidation() {
 @main
 struct TestRunner {
     static func main() {
-        testDictionaryCleanupSafety()
         testVolumeStoreLocking()
         testAudioActivityTrackerLocking()
         testAudioActivityTrackerPrune()
         testVolumeStorePersistence()
         testTapControlAndConcurrency()
         testAudioDSPAllLayouts()
+        testOffMainRuntimeConcurrencySafety()
         testAudioOutputDeviceIconsAndTransport()
         testUpdateVersionAndURLValidation()
         print("\nAll unit tests passed successfully!")

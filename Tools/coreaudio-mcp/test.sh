@@ -71,12 +71,23 @@ RESP8_MAXV=$(send_request '{"jsonrpc":"2.0","id":8,"method":"tools/call","params
 echo "$RESP8_MAXV" | grep -q "vDSP_maxv"
 echo "  Passed."
 
-echo "Test 9: JSON-RPC 2.0 parse error includes id:null and invalid jsonrpc returns -32600..."
+echo "Test 9: JSON-RPC 2.0 parse error (-32700 + id:null) vs invalid request (-32600)..."
 RESP9_PARSE=$(send_request '{not valid json')
 echo "$RESP9_PARSE" | grep -q '"id":null'
 echo "$RESP9_PARSE" | grep -q -- '-32700'
 RESP9_VER=$(send_request '{"jsonrpc":"1.0","id":9,"method":"ping"}')
 echo "$RESP9_VER" | grep -q -- '-32600'
+RESP9_MISSING=$(send_request '{"jsonrpc":"2.0","id":10}')
+echo "$RESP9_MISSING" | grep -q -- '-32600'
+echo "$RESP9_MISSING" | grep -q '"id":10'
 echo "  Passed."
 
-echo "=== All 9 Smoke Tests Passed Successfully! ==="
+echo "Test 10: check_realtime_safety handles CRLF, multiline strings, C char literals & Swift interpolation..."
+RESP10_SAFE=$(send_request '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"check_realtime_safety","arguments":{"code":"let s = \"\"\"\r\nmalloc(64)\r\n\"\"\"\r\nchar q = '\''\"'\'';\r\nvDSP_vsmul(src, 1, &gain, dst, 1, count)"}}}')
+echo "$RESP10_SAFE" | grep -q "PASSED AUDIT"
+RESP10_INTERP=$(send_request '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"check_realtime_safety","arguments":{"code":"let a = 1\r\nlet s = \"val: \\(malloc(8))\""}}}')
+echo "$RESP10_INTERP" | grep -q "Line 2"
+echo "$RESP10_INTERP" | grep -q "Heap Allocation"
+echo "  Passed."
+
+echo "=== All 10 Smoke Tests Passed Successfully! ==="

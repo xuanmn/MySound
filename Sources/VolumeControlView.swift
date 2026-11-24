@@ -37,6 +37,15 @@ struct AppVolume: Identifiable {
 // MARK: - App Manager
 // =============================================================================
 
+/// Sendable off-main discovery snapshot produced by `AppManager.discoverAudioApps(priorVolumes:)`,
+/// allowing icon resolution (`NSImage`) to remain strictly isolated to `@MainActor`.
+struct DiscoveredAppSnapshot: Sendable {
+    let pid: pid_t
+    let name: String
+    let bundleIdentifier: String?
+    let volume: Double
+}
+
 /// `AppManager` observes running macOS applications, determines which ones are actively producing audio,
 /// and maintains the list of active application volume controls.
 @MainActor
@@ -53,6 +62,17 @@ class AppManager: ObservableObject {
 
     /// Optional refresh timer active ONLY while the popover window is open to animate live waveform states.
     nonisolated(unsafe) private var visibleTimer: Timer?
+
+    /// Cancellable background discovery task & monotonic generation counter to discard stale completions.
+    nonisolated(unsafe) private var pendingUpdateTask: Task<Void, Never>?
+    private var updateGeneration: UInt64 = 0
+
+    /// Main-actor icon cache keyed by bundleIdentifier to avoid repeated `.icns` disk reads.
+    private let iconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 100
+        return cache
+    }()
 
     init() {
         // Trigger immediate background app discovery & persistent-volume tap restoration
@@ -98,14 +118,11 @@ class AppManager: ObservableObject {
 
     deinit {
         visibleTimer?.invalidate()
+        pendingUpdateTask?.cancel()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
-    // Debounce work item & monotonic generation counter to discard stale background completions
-    private var pendingUpdate: DispatchWorkItem?
-    private var updateGeneration: UInt64 = 0
-
-    /// Refreshes the list of active audio-producing applications on a background queue.
+    /// Refreshes the list of active audio-producing applications asynchronously off the main thread.
     @objc func updateApps(notification: Notification? = nil) {
         if let terminatedApp = notification?.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
            notification?.name == NSWorkspace.didTerminateApplicationNotification {
@@ -117,119 +134,130 @@ class AppManager: ObservableObject {
     }
 
     private func scheduleAppsUpdate(immediate: Bool) {
-        pendingUpdate?.cancel()
+        pendingUpdateTask?.cancel()
         updateGeneration &+= 1
         let generation = updateGeneration
-        let existingApps = self.apps
+        let priorVolumes = Dictionary(self.apps.map { ($0.pid, $0.volume) }, uniquingKeysWith: { a, _ in a })
 
-        let workItem = DispatchWorkItem { [weak self] in
-            let newApps = Self.getRunningApps(existingApps: existingApps)
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.updateGeneration == generation else { return }
-                // Reconcile against the latest main-thread volumes so concurrent slider edits are never overwritten
-                let latestVolumes = Dictionary(self.apps.map { ($0.pid, $0.volume) }, uniquingKeysWith: { a, _ in a })
-                let reconciledApps = newApps.map { app -> AppVolume in
-                    var updated = app
-                    if let latest = latestVolumes[app.pid] {
-                        updated.volume = latest
-                    } else if let inMemory = VolumeStore.shared.getExplicit(app.pid) {
-                        updated.volume = Double(inMemory)
-                    }
-                    return updated
-                }
-
-                let currentPIDs = self.apps.map { $0.pid }
-                let newPIDs = reconciledApps.map { $0.pid }
-
-                // Only trigger SwiftUI view updates if the list of active PIDs changed
-                if currentPIDs != newPIDs {
-                    self.apps = reconciledApps
-                }
-
-                let newActive = Set(reconciledApps.lazy
-                    .filter { AudioTapManager.shared.isAudioActive(for: $0.pid, window: 1.2) }
-                    .map(\.pid))
-                if newActive != self.activePIDs {
-                    self.activePIDs = newActive
-                }
-
-                // Only create taps for apps whose volume actually differs from 100%.
-                // A tap at unity gain is pure overhead (aggregate device + RT IO proc + buffer copy).
-                for app in reconciledApps where app.volume < 0.999 {
-                    AudioTapManager.shared.ensureTapCreated(for: app.pid, initialVolume: Float(app.volume))
-                }
+        pendingUpdateTask = Task { @MainActor [weak self] in
+            if !immediate {
+                // 50ms debounce prevents storm of updates if multiple HAL processes notify simultaneously
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled else { return }
             }
-        }
-        pendingUpdate = workItem
-        if immediate {
-            DispatchQueue.global(qos: .utility).async(execute: workItem)
-        } else {
-            // 50ms debounce prevents storm of updates if multiple HAL processes notify simultaneously
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.05, execute: workItem)
+
+            // Run CoreAudio HAL & NSWorkspace enumeration on a nonisolated detached utility task
+            // so Swift 6 never injects a @MainActor executor assertion on a background thread.
+            let snapshots = await Task.detached(priority: .utility) {
+                AppManager.discoverAudioApps(priorVolumes: priorVolumes)
+            }.value
+
+            guard !Task.isCancelled, let self = self, self.updateGeneration == generation else { return }
+            self.applyDiscoveredApps(snapshots)
         }
     }
 
-    // -------------------------------------------------------------------------
-    // MARK: - Icon Cache
-    // Reading .icns files from disk on every poll cycle is expensive.
-    // We cache NSImages by bundleIdentifier for fast memory lookup using NSCache.
-    // -------------------------------------------------------------------------
-    private nonisolated static let iconCache: SendableCache<NSString, NSImage> = {
-        let cache = SendableCache<NSString, NSImage>()
-        cache.countLimit = 100
-        return cache
-    }()
+    /// Resolves icons on `@MainActor`, reconciles live slider edits, updates published state,
+    /// and ensures taps exist for any non-unity apps.
+    private func applyDiscoveredApps(_ snapshots: [DiscoveredAppSnapshot]) {
+        let latestVolumes = Dictionary(self.apps.map { ($0.pid, $0.volume) }, uniquingKeysWith: { a, _ in a })
+        let existingIcons = Dictionary(self.apps.map { ($0.pid, $0.icon) }, uniquingKeysWith: { a, _ in a })
 
-    /// Retrieves an application's icon from memory cache or loads it from the application bundle.
-    nonisolated private static func cachedIcon(for app: NSRunningApplication) -> NSImage? {
-        guard let bundleID = app.bundleIdentifier else { return app.icon }
-        let key = bundleID as NSString
-        if let cached = iconCache.object(forKey: key) {
-            return cached
+        var reconciledApps: [AppVolume] = []
+        reconciledApps.reserveCapacity(snapshots.count)
+
+        for snap in snapshots {
+            guard let icon = existingIcons[snap.pid] ?? cachedIcon(for: snap.pid, bundleIdentifier: snap.bundleIdentifier) else {
+                continue
+            }
+            let volume: Double
+            if let latest = latestVolumes[snap.pid] {
+                volume = latest
+            } else if let inMemory = VolumeStore.shared.getExplicit(snap.pid) {
+                volume = Double(inMemory)
+            } else {
+                volume = snap.volume
+            }
+            reconciledApps.append(AppVolume(
+                pid: snap.pid,
+                name: snap.name,
+                bundleIdentifier: snap.bundleIdentifier,
+                icon: icon,
+                volume: volume
+            ))
         }
-        guard let icon = app.icon else { return nil }
-        iconCache.setObject(icon, forKey: key)
-        return icon
+
+        let currentPIDs = self.apps.map { $0.pid }
+        let newPIDs = reconciledApps.map { $0.pid }
+        if currentPIDs != newPIDs {
+            self.apps = reconciledApps
+        }
+
+        let newActive = Set(reconciledApps.lazy
+            .filter { AudioTapManager.shared.isAudioActive(for: $0.pid, window: 1.2) }
+            .map(\.pid))
+        if newActive != self.activePIDs {
+            self.activePIDs = newActive
+        }
+
+        // Only create taps for apps whose volume actually differs from 100%.
+        // A tap at unity gain is pure overhead (aggregate device + RT IO proc + buffer copy).
+        for app in reconciledApps where app.volume < 0.999 {
+            AudioTapManager.shared.ensureTapCreated(for: app.pid, initialVolume: Float(app.volume))
+        }
     }
 
-    /// Queries running GUI applications and cross-references them against active CoreAudio audio streams.
-    /// - Parameter existingApps: Currently tracked apps (used to preserve user-adjusted volume sliders).
-    /// - Returns: Sorted list of `AppVolume` instances representing audio-playing applications.
-    nonisolated static func getRunningApps(existingApps: [AppVolume]) -> [AppVolume] {
+    /// Retrieves an application's icon from the main-actor memory cache or loads it from its bundle.
+    private func cachedIcon(for pid: pid_t, bundleIdentifier: String?) -> NSImage? {
+        if let bundleID = bundleIdentifier {
+            let key = bundleID as NSString
+            if let cached = iconCache.object(forKey: key) {
+                return cached
+            }
+            guard let icon = NSRunningApplication(processIdentifier: pid)?.icon else { return nil }
+            iconCache.setObject(icon, forKey: key)
+            return icon
+        }
+        return NSRunningApplication(processIdentifier: pid)?.icon
+    }
+
+    /// Queries running GUI applications off the main thread and cross-references them against
+    /// active CoreAudio audio streams, returning strictly `Sendable` snapshots.
+    nonisolated static func discoverAudioApps(priorVolumes: [pid_t: Double]) -> [DiscoveredAppSnapshot] {
         // Step 1: Query CoreAudio for all PIDs actively outputting audio
         let activeAudioPIDs = AudioTapManager.getAudioActivePIDs()
 
         // Step 2: Query NSWorkspace for regular GUI applications (ignoring background daemons)
-        let allRunning = NSWorkspace.shared.runningApplications
-        let runningApps = allRunning.filter { app in
-            let isRegular = app.activationPolicy == .regular
-            let isActive = activeAudioPIDs.contains(app.processIdentifier)
-            return isRegular && isActive
+        let runningApps = NSWorkspace.shared.runningApplications.filter { app in
+            app.activationPolicy == .regular && activeAudioPIDs.contains(app.processIdentifier)
         }
 
-        // Step 3: Construct AppVolume models preserving prior volume adjustments or persistent preferences
-        var newApps: [AppVolume] = []
-        let priorVolumes = Dictionary(existingApps.map { ($0.pid, $0.volume) }, uniquingKeysWith: { a, _ in a })
+        // Step 3: Build Sendable snapshots preserving prior slider edits or persistent preferences
+        var snapshots: [DiscoveredAppSnapshot] = []
+        snapshots.reserveCapacity(runningApps.count)
         for app in runningApps {
-            guard let name = app.localizedName,
-                  let icon = cachedIcon(for: app) else { continue }
-
+            guard let name = app.localizedName else { continue }
+            let pid = app.processIdentifier
             let bundleID = app.bundleIdentifier
-            let existingVolume: Double
-            if let prior = priorVolumes[app.processIdentifier] {
-                existingVolume = prior
-            } else if let inMemory = VolumeStore.shared.getExplicit(app.processIdentifier) {
-                existingVolume = Double(inMemory)
+            let resolvedVolume: Double
+            if let prior = priorVolumes[pid] {
+                resolvedVolume = prior
+            } else if let inMemory = VolumeStore.shared.getExplicit(pid) {
+                resolvedVolume = Double(inMemory)
             } else if let bID = bundleID, let saved = VolumeStore.shared.getPersistentVolume(for: bID) {
-                existingVolume = saved
+                resolvedVolume = saved
             } else {
-                existingVolume = 1.0
+                resolvedVolume = 1.0
             }
-            newApps.append(AppVolume(pid: app.processIdentifier, name: name, bundleIdentifier: bundleID, icon: icon, volume: existingVolume))
+            snapshots.append(DiscoveredAppSnapshot(
+                pid: pid,
+                name: name,
+                bundleIdentifier: bundleID,
+                volume: resolvedVolume
+            ))
         }
 
-        // Return alphabetically sorted list
-        return newApps.sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
+        return snapshots.sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
     }
 }
 
@@ -525,6 +553,9 @@ struct VolumeControlView: View {
                                     previousMasterVolume = masterVolume
                                 }
                             }
+                        },
+                        onDoubleClick: {
+                            applyUserMasterVolume(1.0)
                         }
                     )
                     .disabled(!isMasterVolumeSupported)
@@ -541,10 +572,6 @@ struct VolumeControlView: View {
                         @unknown default:
                             break
                         }
-                    }
-                    // Double-click to set master volume to 100%
-                    .onTapGesture(count: 2) {
-                        applyUserMasterVolume(1.0)
                     }
 
                     // Editable percentage readout (or Fixed label when hardware volume is unsupported)
@@ -821,6 +848,13 @@ struct VolumeControlView: View {
             }
             syncMasterStateFromSystem(tapManager.getSystemVolumeState())
         }
+        // Re-register volume listeners after coreaudiod restarts even if the device ID matches
+        .onChange(of: tapManager.halGeneration) { _, _ in
+            if isPopoverVisible {
+                setupVolumeListeners()
+            }
+            syncMasterStateFromSystem(tapManager.getSystemVolumeState())
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -859,7 +893,8 @@ struct VolumeControlView: View {
                 try service.unregister()
             }
         } catch {
-            print("ERROR: Could not update launch at login status: \(error)")
+            AppLogger.shared.log("Could not update launch at login status: \(error)")
+            checkLaunchAtLoginStatus()
         }
     }
 
@@ -1252,7 +1287,10 @@ struct AppVolumeRow: View {
                 BoxySlider(
                     value: $app.volume,
                     tint: sliderTint,
-                    onEditingChanged: handleScrubStateChange
+                    onEditingChanged: handleScrubStateChange,
+                    onDoubleClick: {
+                        app.volume = 1.0
+                    }
                 )
                     .accessibilityLabel("\(app.name) volume")
                     .accessibilityValue("\(Int(app.volume * 100)) percent")
@@ -1265,10 +1303,6 @@ struct AppVolumeRow: View {
                         @unknown default:
                             break
                         }
-                    }
-                    // Double-click to set application volume to 100%
-                    .onTapGesture(count: 2) {
-                        app.volume = 1.0
                     }
                     .animation(.easeInOut(duration: 0.2), value: isActive)
 
@@ -1506,6 +1540,7 @@ struct BoxySlider: View {
     @Binding var value: Double
     var tint: Color = .blue
     var onEditingChanged: ((Bool) -> Void)? = nil
+    var onDoubleClick: (() -> Void)? = nil
 
     @State private var isHovered: Bool = false
     @State private var isDragging: Bool = false
@@ -1577,8 +1612,23 @@ struct BoxySlider: View {
                         }
                     }
             )
+            .highPriorityGesture(
+                TapGesture(count: 2).onEnded {
+                    if isDragging {
+                        isDragging = false
+                        onEditingChanged?(false)
+                    }
+                    onDoubleClick?()
+                }
+            )
         }
         .frame(height: max(thumbSize + 4, 18))
+        .onDisappear {
+            if isDragging {
+                isDragging = false
+                onEditingChanged?(false)
+            }
+        }
     }
 }
 

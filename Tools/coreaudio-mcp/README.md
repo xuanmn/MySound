@@ -1,6 +1,6 @@
 # `coreaudio-mcp` — macOS CoreAudio & Process Tap MCP Server
 
-A standalone, native Apple Silicon Model Context Protocol (MCP) server providing authoritative documentation, private SPI references, production-tested Swift implementation recipes, and real-time audio thread safety audits for macOS CoreAudio, Audio HAL, and Process Taps (`CATapDescription`).
+A standalone, native Apple Silicon Model Context Protocol (MCP) server providing authoritative documentation, macOS 14.2+ Process Tap & private SPI references, production-tested Swift implementation recipes, and real-time audio thread safety audits for macOS CoreAudio, Audio HAL, and Process Taps (`CATapDescription`).
 
 ---
 
@@ -10,7 +10,7 @@ A standalone, native Apple Silicon Model Context Protocol (MCP) server providing
 
 | Tool | Description |
 | :--- | :--- |
-| **`search_apis`** | Search across macOS CoreAudio APIs, private SPIs (`CATapDescription`), HAL properties, and Accelerate `vDSP` functions with optional framework and SPI filters. |
+| **`search_apis`** | Search across macOS CoreAudio Process Tap APIs (`CATapDescription`), HAL properties, private SPIs (`responsibility_get_pid_responsible_for_pid`), and Accelerate `vDSP` functions with optional framework and SPI filters. |
 | **`get_api_details`** | Retrieve in-depth specifications, exact Swift/C signatures, parameters, required entitlements (`Entitlements.plist`), real-time safety rules, and known pitfalls for a symbol. |
 | **`get_code_recipe`** | Access production-tested, zero-dependency Swift implementation templates (process tap lifecycle, aggregate device routing, in-place `vDSP` gain scaling, lock-free volume stores). |
 | **`check_realtime_safety`** | Run a static heuristic audit on Swift or C audio callback code (`AudioDeviceIOProc`, `AURenderCallback`) to detect heap allocations, Swift Concurrency hops, blocking mutexes, and dynamic Objective-C messaging. |

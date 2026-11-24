@@ -33,11 +33,16 @@ jobs:
           INPUT_TAG: ${{ inputs.version_tag || github.event.inputs.version_tag }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          VER=$(plutil -extract version raw version.json)
+          EXPECTED_TAG="v${VER}"
           if [ -n "$INPUT_TAG" ]; then
             TAG="$INPUT_TAG"
+            if [ "$TAG" != "$EXPECTED_TAG" ]; then
+              echo "::error::Requested version_tag (${TAG}) does not match version.json (${EXPECTED_TAG}). Update version.json first so Info.plist matches the release tag."
+              exit 1
+            fi
           else
-            VER=$(plutil -extract version raw version.json)
-            TAG="v${VER}"
+            TAG="$EXPECTED_TAG"
           fi
           if [ "$EVENT_NAME" = "push" ] && git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
             echo "Tag ${TAG} already exists; skipping automatic release to avoid overwriting existing release assets."
@@ -77,7 +82,8 @@ jobs:
           test -f build/MySound.zip
           lipo -info build/MySound.app/Contents/MacOS/MySound
           codesign --verify --deep --strict build/MySound.app
-          codesign -d --entitlements - --xml build/MySound.app | grep -q "com.apple.security.system-audio-capture"
+          ENT_XML=$(codesign -d --entitlements - --xml build/MySound.app)
+          grep -q "com.apple.security.system-audio-capture" <<< "$ENT_XML"
 
       - name: Create GitHub Release and Upload Assets
         if: steps.release_info.outputs.should_release == 'true'

@@ -42,7 +42,7 @@ echo "⬇️  Downloading latest MySound build..."
 DMG_PATH="${TMP_DIR}/MySound.dmg"
 DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${APP_NAME}.dmg"
 
-curl -fSL "$DOWNLOAD_URL" -o "$DMG_PATH" || {
+curl -fSL --proto '=https' --tlsv1.2 "$DOWNLOAD_URL" -o "$DMG_PATH" || {
     echo "❌ Download failed. Please download MySound manually from GitHub Releases."
     exit 1
 }
@@ -70,8 +70,12 @@ hdiutil detach "$MOUNT_DIR" -quiet
 rmdir "$MOUNT_DIR" 2>/dev/null || true
 MOUNT_DIR=""
 
-# Stop running instance only after staged bundle is verified
+# Stop running instance only after staged bundle is verified, and wait briefly for clean tap teardown
 killall "${APP_NAME}" 2>/dev/null || true
+for _ in $(seq 1 25); do
+    pgrep -x "${APP_NAME}" >/dev/null 2>&1 || break
+    sleep 0.2
+done
 
 # Atomic swap with rollback so an interrupted install never destroys an existing app
 if [ -d "$APP_PATH" ]; then
@@ -94,7 +98,8 @@ xattr -rd com.apple.quarantine "$APP_PATH" 2>/dev/null || true
 
 # Only refresh signature for ad-hoc signed builds — never overwrite Developer ID signatures,
 # and never re-sign without valid XML entitlements containing system-audio-capture.
-if codesign -dv "$APP_PATH" 2>&1 | grep -q "Signature=adhoc"; then
+CS_INFO=$(codesign -dv "$APP_PATH" 2>&1 || true)
+if grep -q "Signature=adhoc" <<< "$CS_INFO"; then
     ENTITLEMENTS_TMP="${TMP_DIR}/entitlements.plist"
     codesign -d --entitlements - --xml "$APP_PATH" > "$ENTITLEMENTS_TMP" 2>/dev/null || true
     if [ -s "$ENTITLEMENTS_TMP" ] && grep -q "com.apple.security.system-audio-capture" "$ENTITLEMENTS_TMP"; then

@@ -121,7 +121,7 @@ public struct CoreAudioRegistry: Sendable {
             signature: "func AudioHardwareCreateAggregateDevice(_ inDescription: CFDictionary, _ outDeviceID: UnsafeMutablePointer<AudioDeviceID>) -> OSStatus",
             summary: "Creates a virtual aggregate audio device combining multiple physical and/or tap subdevices into a unified audio endpoint.",
             parameters: [
-                ParameterDoc(name: "inDescription", type: "CFDictionary", description: "Dictionary specifying aggregate device properties (UID, Name, SubDeviceList, MasterSubDevice)."),
+                ParameterDoc(name: "inDescription", type: "CFDictionary", description: "Dictionary specifying aggregate device properties (UID, Name, SubDeviceList, MainSubDevice / kAudioAggregateDeviceMainSubDeviceKey)."),
                 ParameterDoc(name: "outDeviceID", type: "UnsafeMutablePointer<AudioDeviceID>", description: "Pointer to receive the created aggregate AudioDeviceID.")
             ],
             returnInfo: "Returns `noErr` (0) on success.",

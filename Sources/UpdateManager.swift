@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import os
 
 // MARK: - Data Models
 
@@ -100,7 +101,7 @@ class UpdateManager: ObservableObject {
             if manual {
                 self.showErrorAlert(error: "Could not fetch update info. Push version.json to your main branch or create a Release on GitHub.")
             } else {
-                print("Update check: Remote version file not found on GitHub yet.")
+                AppLogger.shared.log("Update check: Remote version file not found on GitHub yet.")
             }
         }
     }
@@ -180,6 +181,14 @@ class UpdateManager: ObservableObject {
         let prerelease: [String]
     }
 
+    private nonisolated static func parseUnsignedDecimalInt<S: StringProtocol>(_ segment: S) -> Int? {
+        guard !segment.isEmpty,
+              segment.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return nil
+        }
+        return Int(segment)
+    }
+
     private nonisolated static func parseSemVer(_ raw: String) -> ParsedSemVer? {
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while trimmed.first == "v" || trimmed.first == "V" {
@@ -191,19 +200,22 @@ class UpdateManager: ObservableObject {
         let withoutBuild = trimmed.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)[0]
         let parts = withoutBuild.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
         let corePart = String(parts[0])
-        let coreSegments = corePart.split(separator: ".")
+        let coreSegments = corePart.split(separator: ".", omittingEmptySubsequences: false)
         guard !coreSegments.isEmpty else { return nil }
 
         var coreInts: [Int] = []
         coreInts.reserveCapacity(coreSegments.count)
         for seg in coreSegments {
-            guard let val = Int(seg), val >= 0 else { return nil }
+            guard let val = parseUnsignedDecimalInt(seg) else { return nil }
             coreInts.append(val)
         }
 
         let prerelease: [String]
-        if parts.count > 1 && !parts[1].isEmpty {
-            prerelease = parts[1].split(separator: ".").map(String.init)
+        if parts.count > 1 {
+            guard !parts[1].isEmpty else { return nil }
+            let preSegments = parts[1].split(separator: ".", omittingEmptySubsequences: false)
+            guard preSegments.allSatisfy({ !$0.isEmpty }) else { return nil }
+            prerelease = preSegments.map(String.init)
         } else {
             prerelease = []
         }
@@ -242,7 +254,7 @@ class UpdateManager: ObservableObject {
             let lhs = newPre[i]
             let rhs = curPre[i]
             if lhs == rhs { continue }
-            switch (Int(lhs), Int(rhs)) {
+            switch (parseUnsignedDecimalInt(lhs), parseUnsignedDecimalInt(rhs)) {
             case let (lInt?, rInt?):
                 return lInt > rInt
             case (_?, nil):
@@ -310,24 +322,32 @@ class UpdateManager: ObservableObject {
 
         Task { [weak self] in
             guard let self else { return }
-            // Ephemeral no-cache session prevents stale cached archives across releases
-            let delegate = DownloadProgressDelegate { [weak self] progress in
+            // Ephemeral no-cache session prevents stale cached archives across releases.
+            // Task-level URLSessionTaskDelegate tracks live download progress via task.progress
+            // and intercepts every intermediate HTTP redirect before connecting.
+            let taskDelegate = DownloadTaskDelegate { [weak self] progress in
+                let clamped = max(0.0, min(1.0, progress))
                 Task { @MainActor [weak self] in
-                    self?.downloadProgress = progress
-                    self?.updateStatus = "Downloading update (\(Int(progress * 100))%)..."
+                    self?.downloadProgress = clamped
+                    self?.updateStatus = "Downloading update (\(Int(clamped * 100))%)..."
                 }
             }
             let downloadConfig = URLSessionConfiguration.ephemeral
             downloadConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             downloadConfig.urlCache = nil
-            let downloadSession = URLSession(configuration: downloadConfig, delegate: delegate, delegateQueue: nil)
+            let downloadSession = URLSession(configuration: downloadConfig)
+            var stagedZipURL: URL?
+            var stagedExtractDir: URL?
             
             do {
-                // Step 1: Stream download using URLSessionDownloadDelegate to track progress smoothly
+                // Step 1: Stream download with per-task delegate for live progress & redirect validation
                 var downloadRequest = URLRequest(url: zipURL)
                 downloadRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-                let (tempFileURL, response) = try await downloadSession.download(for: downloadRequest)
+                let (tempFileURL, response) = try await downloadSession.download(for: downloadRequest, delegate: taskDelegate)
 
+                if let blockedURL = taskDelegate.blockedRedirectURL {
+                    throw NSError(domain: "UpdateError", code: 5, userInfo: [NSLocalizedDescriptionKey: "Update download attempted to redirect to an untrusted host (\(blockedURL.host ?? "unknown"))."])
+                }
                 guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
                     throw NSError(domain: "UpdateError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to download update package (HTTP status \((response as? HTTPURLResponse)?.statusCode ?? 0)). Please ensure a release asset is published on GitHub."])
                 }
@@ -338,9 +358,9 @@ class UpdateManager: ObservableObject {
                 // Move downloaded temp file to a known temporary location
                 let tempZipURL = FileManager.default.temporaryDirectory.appendingPathComponent("MySound_Update_\(UUID().uuidString).zip")
                 try FileManager.default.moveItem(at: tempFileURL, to: tempZipURL)
+                stagedZipURL = tempZipURL
                 
-                // Invalidate the download session to break the delegate retain cycle
-                downloadSession.invalidateAndCancel()
+                downloadSession.finishTasksAndInvalidate()
                 
                 await MainActor.run {
                     self.downloadProgress = 1.0
@@ -350,6 +370,7 @@ class UpdateManager: ObservableObject {
                 // Step 2: Create a unique staging directory for extraction
                 let tempExtractDir = FileManager.default.temporaryDirectory.appendingPathComponent("MySound_Update_\(UUID().uuidString)")
                 try FileManager.default.createDirectory(at: tempExtractDir, withIntermediateDirectories: true)
+                stagedExtractDir = tempExtractDir
                 
                 // Extract using macOS `ditto -x -k` (preserves signatures, metadata, and symlinks)
                 let dittoStatus = try await Self.runProcess(
@@ -436,7 +457,8 @@ class UpdateManager: ObservableObject {
                     if mv \(shellEscape(newAppPath)) \(shellEscape(currentAppPath)); then
                         rm -rf \(shellEscape(backupAppPath))
                         xattr -rd com.apple.quarantine \(shellEscape(currentAppPath)) 2>/dev/null || true
-                        if codesign -dv \(shellEscape(currentAppPath)) 2>&1 | grep -q "Signature=adhoc"; then
+                        CS_INFO=$(codesign -dv \(shellEscape(currentAppPath)) 2>&1 || true)
+                        if grep -q "Signature=adhoc" <<< "$CS_INFO"; then
                             codesign -d --entitlements - --xml \(shellEscape(currentAppPath)) > \(shellEscape(entitlementsTmpPath)) 2>/dev/null || true
                             if [ -s \(shellEscape(entitlementsTmpPath)) ] && grep -q "com.apple.security.system-audio-capture" \(shellEscape(entitlementsTmpPath)); then
                                 codesign --force --deep --sign - --entitlements \(shellEscape(entitlementsTmpPath)) \(shellEscape(currentAppPath)) 2>/dev/null || true
@@ -463,8 +485,14 @@ class UpdateManager: ObservableObject {
                 }
                 
             } catch {
-                // Invalidate the download session to break the delegate retain cycle
+                // Clean up download session and any staged temporary files on failure
                 downloadSession.invalidateAndCancel()
+                if let extractDir = stagedExtractDir {
+                    try? FileManager.default.removeItem(at: extractDir)
+                }
+                if let zipFile = stagedZipURL {
+                    try? FileManager.default.removeItem(at: zipFile)
+                }
                 // If automatic update fails, alert user and offer browser download fallback (trusted HTTPS only)
                 await MainActor.run {
                     self.isDownloading = false
@@ -513,29 +541,72 @@ class UpdateManager: ObservableObject {
     }
 }
 
-// MARK: - Download Progress Tracking
+// MARK: - Download Task Progress & Redirect Validation
 
-/// `DownloadProgressDelegate` tracks download bytes and converts them to a 0.0...1.0 fraction.
-/// Used by `performInAppUpdate()` for efficient streaming without accumulating bytes in RAM.
-final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelegate {
+/// `DownloadTaskDelegate` attaches directly to `URLSession.download(for:delegate:)`,
+/// observing live `task.progress.fractionCompleted` updates and validating every intermediate
+/// HTTP redirect against `UpdateManager.isTrustedUpdateURL(_:)` before connecting.
+final class DownloadTaskDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private struct State {
+        var progressObservation: NSKeyValueObservation?
+        var blockedRedirectURL: URL?
+    }
+
     private let progressHandler: @Sendable (Double) -> Void
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    var blockedRedirectURL: URL? {
+        lock.withLock { $0.blockedRedirectURL }
+    }
 
     init(progressHandler: @escaping @Sendable (Double) -> Void) {
         self.progressHandler = progressHandler
     }
 
-    /// Invoked periodically as data packets arrive from the network.
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        if totalBytesExpectedToWrite > 0 {
-            let progress = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
-            progressHandler(progress)
+    deinit {
+        let obs = lock.withLock { state -> NSKeyValueObservation? in
+            let current = state.progressObservation
+            state.progressObservation = nil
+            return current
+        }
+        obs?.invalidate()
+    }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        let handler = self.progressHandler
+        let observation = task.progress.observe(\.fractionCompleted, options: [.new]) { progress, _ in
+            handler(max(0.0, min(1.0, progress.fractionCompleted)))
+        }
+        let previous = lock.withLock { state -> NSKeyValueObservation? in
+            let old = state.progressObservation
+            state.progressObservation = observation
+            return old
+        }
+        previous?.invalidate()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if let targetURL = request.url, UpdateManager.isTrustedUpdateURL(targetURL) {
+            completionHandler(request)
+        } else {
+            lock.withLock { $0.blockedRedirectURL = request.url }
+            completionHandler(nil)
         }
     }
 
-    /// Required by `URLSessionDownloadDelegate`.
-    /// The async `URLSession.download(from:)` method handles file moving directly.
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        // Handled directly by async download(from:) API
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let obs = lock.withLock { state -> NSKeyValueObservation? in
+            let current = state.progressObservation
+            state.progressObservation = nil
+            return current
+        }
+        obs?.invalidate()
     }
 }
 

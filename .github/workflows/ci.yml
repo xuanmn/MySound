@@ -32,8 +32,8 @@ jobs:
           fi
           xcodebuild -version
 
-      - name: Make build script executable
-        run: chmod +x build.sh
+      - name: Make build scripts executable
+        run: chmod +x build.sh Tools/coreaudio-mcp/build.sh Tools/coreaudio-mcp/test.sh
 
       - name: Compile and Package MySound
         run: ./build.sh

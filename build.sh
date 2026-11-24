@@ -34,6 +34,8 @@ if [ -f "Tools/test_runner.swift" ]; then
         Sources/AudioDSP.swift \
         Sources/VolumeStore.swift \
         Sources/AudioOutputDevice.swift \
+        Sources/AudioTapManager.swift \
+        Sources/VolumeControlView.swift \
         Sources/UpdateManager.swift \
         Tools/test_runner.swift \
         -target arm64-apple-macos14.2
@@ -115,11 +117,19 @@ fi
 
 echo "Build complete. App bundle created at ${APP_BUNDLE}"
 
+if [ -n "${NOTARIZE_PROFILE:-}" ]; then
+    echo "Notarizing app bundle before packaging ZIP & DMG using profile: ${NOTARIZE_PROFILE}..."
+    NOTARIZE_ZIP="${BUILD_DIR}/${APP_NAME}-notarize.zip"
+    ditto -c -k --keepParent "${APP_BUNDLE}" "${NOTARIZE_ZIP}"
+    xcrun notarytool submit "${NOTARIZE_ZIP}" --keychain-profile "${NOTARIZE_PROFILE}" --wait
+    rm -f "${NOTARIZE_ZIP}"
+    echo "Stapling notarization ticket to ${APP_BUNDLE}..."
+    xcrun stapler staple "${APP_BUNDLE}"
+fi
+
 echo "Packaging app for distribution..."
-# Create a ZIP file for easy sharing
-pushd "${BUILD_DIR}" > /dev/null
-zip -r -q "${APP_NAME}.zip" "${APP_NAME}.app"
-popd > /dev/null
+# Create a ZIP archive using ditto to match UpdateManager's `ditto -x -k` extraction
+ditto -c -k --keepParent "${APP_BUNDLE}" "${BUILD_DIR}/${APP_NAME}.zip"
 
 # Create a DMG installer file with Applications drag-and-drop link
 echo "Creating DMG installer..."

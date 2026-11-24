@@ -22,10 +22,28 @@ public final class McpServer: @unchecked Sendable {
             }
 
             do {
-                let request = try decoder.decode(JsonRpcRequest.self, from: lineData)
-                handleRequest(request)
+                let rawObject = try JSONSerialization.jsonObject(with: lineData, options: [.fragmentsAllowed])
+                guard let dict = rawObject as? [String: Any] else {
+                    sendError(id: nil, error: .invalidRequest)
+                    continue
+                }
+                do {
+                    let request = try decoder.decode(JsonRpcRequest.self, from: lineData)
+                    handleRequest(request)
+                } catch {
+                    let extractedId: JsonRpcId?
+                    if let intId = dict["id"] as? Int, !(dict["id"] is Bool) {
+                        extractedId = .int(intId)
+                    } else if let strId = dict["id"] as? String {
+                        extractedId = .string(strId)
+                    } else {
+                        extractedId = nil
+                    }
+                    transport.log("Invalid JSON-RPC request structure: \(error.localizedDescription)")
+                    sendError(id: extractedId, error: .invalidRequest)
+                }
             } catch {
-                transport.log("Failed to parse JSON-RPC request: \(error.localizedDescription)")
+                transport.log("Failed to parse JSON: \(error.localizedDescription)")
                 sendError(id: nil, error: .parseError)
             }
         }
@@ -133,7 +151,7 @@ public final class McpServer: @unchecked Sendable {
 
             ToolDefinition(
                 name: "get_api_details",
-                description: "Retrieve comprehensive documentation, exact Swift/C signature, parameters, entitlements, real-time safety assessment, and common pitfalls for a CoreAudio API or private SPI.",
+                description: "Retrieve comprehensive documentation, exact Swift/C signature, parameters, entitlements, real-time safety assessment, and common pitfalls for a CoreAudio Process Tap API, HAL property, vDSP function, or private SPI.",
                 inputSchema: AnyCodable([
                     "type": "object",
                     "properties": [

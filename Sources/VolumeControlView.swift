@@ -1659,27 +1659,3 @@ struct VisualEffectView: NSViewRepresentable {
         nsView.appearance = NSAppearance(named: .darkAqua)
     }
 }
-
-// =============================================================================
-// MARK: - Thread-Safe Sendable Cache Wrapper
-// =============================================================================
-
-/// `SendableCache` wraps `NSCache` to satisfy `Sendable` in Swift 6 strict concurrency mode.
-/// `NSCache` is internally thread-safe (documented by Apple), so `@unchecked Sendable` is correct.
-final class SendableCache<KeyType: AnyObject, ObjectType: AnyObject>: @unchecked Sendable {
-    private let cache = NSCache<KeyType, ObjectType>()
-
-    /// Maximum number of objects the cache should hold.
-    var countLimit: Int {
-        get { cache.countLimit }
-        set { cache.countLimit = newValue }
-    }
-
-    func object(forKey key: KeyType) -> ObjectType? {
-        cache.object(forKey: key)
-    }
-
-    func setObject(_ obj: ObjectType, forKey key: KeyType) {
-        cache.setObject(obj, forKey: key)
-    }
-}

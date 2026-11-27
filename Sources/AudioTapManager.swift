@@ -2,34 +2,6 @@ import Foundation
 import CoreAudio
 import AudioToolbox
 import AppKit
-import Accelerate
-
-// =============================================================================
-// MARK: - CoreAudio Process Tap C Declarations (macOS 14.2+)
-// =============================================================================
-//
-// In macOS Sonoma (14.2+), Apple introduced CoreAudio Process Taps (<CoreAudio/CATapDescription.h>,
-// <CoreAudio/AudioHardwareTapping.h>). A Process Tap allows an application with the
-// "System Audio Recording" permission to intercept the audio output stream of specific
-// processes (by AudioObjectID) and mute/redirect them into a CoreAudio Aggregate Device.
-
-#if canImport(CoreAudio)
-/// Creates an audio tap targeting one or more process audio object IDs.
-@_silgen_name("AudioHardwareCreateProcessTap")
-func AudioHardwareCreateProcessTap(_ description: CATapDescription, _ tapID: UnsafeMutablePointer<AudioObjectID>) -> OSStatus
-
-/// Destroys a previously created process tap.
-@_silgen_name("AudioHardwareDestroyProcessTap")
-func AudioHardwareDestroyProcessTap(_ tapID: AudioObjectID) -> OSStatus
-
-/// Creates a virtual Aggregate Device that binds the process tap input to the physical hardware output.
-@_silgen_name("AudioHardwareCreateAggregateDevice")
-func AudioHardwareCreateAggregateDevice(_ inDescription: CFDictionary, _ outDeviceID: UnsafeMutablePointer<AudioObjectID>) -> OSStatus
-
-/// Destroys a previously created aggregate device.
-@_silgen_name("AudioHardwareDestroyAggregateDevice")
-func AudioHardwareDestroyAggregateDevice(_ inDeviceID: AudioObjectID) -> OSStatus
-#endif
 
 // =============================================================================
 // MARK: - HAL Property Helpers

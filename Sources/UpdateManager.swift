@@ -159,16 +159,27 @@ class UpdateManager: ObservableObject {
         }
     }
 
-    /// Validates that an update download or fallback browser URL uses HTTPS on a trusted GitHub host for this repository.
+    /// Validates that an update download or fallback browser URL uses HTTPS on a trusted GitHub host
+    /// for this repository, rejecting userinfo, non-443 ports, and raw or percent-encoded path traversal.
     nonisolated static func isTrustedUpdateURL(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              (url.port == nil || url.port == 443),
               let host = url.host?.lowercased() else {
             return false
         }
-        let path = url.standardized.path.lowercased()
+        let decodedPath = url.path
+        if url.pathComponents.contains("..") || decodedPath.split(separator: "/").contains("..") {
+            return false
+        }
+        let normalizedPath = (decodedPath as NSString).standardizingPath.lowercased()
+        if normalizedPath.split(separator: "/").contains("..") {
+            return false
+        }
         switch host {
         case "github.com", "raw.githubusercontent.com":
-            return path.hasPrefix("/xuanmn/mysound/")
+            return normalizedPath.hasPrefix("/xuanmn/mysound/")
         case "objects.githubusercontent.com", "release-assets.githubusercontent.com":
             return true
         default:

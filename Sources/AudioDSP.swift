@@ -65,6 +65,22 @@ enum AudioDSP {
     /// Peak magnitude threshold above which a buffer is considered audibly active.
     private static let activityThreshold: Float = 0.0005
 
+    /// Returns a zero-overhead `UnsafeBufferPointer<AudioBuffer>` view directly over a CoreAudio
+    /// `AudioBufferList`, avoiding resilient `libswiftCoreAudio` `UnsafeMutableAudioBufferListPointer`
+    /// metadata/subscript dispatch and `Collection.isEmpty` witness-table lookups on the RT thread.
+    @inline(__always)
+    static func audioBuffers(from listPtr: UnsafePointer<AudioBufferList>) -> UnsafeBufferPointer<AudioBuffer> {
+        let count = Int(listPtr.pointee.mNumberBuffers)
+        guard count > 0 else {
+            return UnsafeBufferPointer(start: nil, count: 0)
+        }
+        let offset = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers)!
+        let firstBuf = UnsafeRawPointer(listPtr)
+            .advanced(by: offset)
+            .assumingMemoryBound(to: AudioBuffer.self)
+        return UnsafeBufferPointer(start: firstBuf, count: count)
+    }
+
     @inline(__always)
     private static func zeroBuffer(_ buf: AudioBuffer) {
         if let dst = buf.mData, buf.mDataByteSize > 0 {
@@ -73,7 +89,7 @@ enum AudioDSP {
     }
 
     @inline(__always)
-    private static func zeroAllOutputs(_ outputs: UnsafeMutableAudioBufferListPointer) {
+    private static func zeroAllOutputs(_ outputs: UnsafeBufferPointer<AudioBuffer>) {
         for idx in 0..<outputs.count {
             zeroBuffer(outputs[idx])
         }
@@ -100,7 +116,7 @@ enum AudioDSP {
     /// - Multiple 1-channel buffers are unambiguously non-interleaved (`true`).
     @inline(__always)
     private static func resolveNonInterleaved(
-        buffers: UnsafeMutableAudioBufferListPointer,
+        buffers: UnsafeBufferPointer<AudioBuffer>,
         fallback: Bool
     ) -> Bool {
         if buffers.count == 1 && buffers[0].mNumberChannels > 1 {
@@ -117,13 +133,13 @@ enum AudioDSP {
     /// Non-finite (`NaN`/`±inf`) or `<= 0` gain values safely silence outputs.
     @inline(__always)
     static func processAudioBuffers(
-        inputs: UnsafeMutableAudioBufferListPointer,
-        outputs: UnsafeMutableAudioBufferListPointer,
+        inputs: UnsafeBufferPointer<AudioBuffer>,
+        outputs: UnsafeBufferPointer<AudioBuffer>,
         format: AudioTapFormat,
         gain: Float
     ) -> Bool {
-        guard !outputs.isEmpty else { return false }
-        guard !inputs.isEmpty else {
+        guard outputs.count > 0 else { return false }
+        guard inputs.count > 0 else {
             zeroAllOutputs(outputs)
             return false
         }
@@ -147,8 +163,8 @@ enum AudioDSP {
 
     @inline(__always)
     private static func processNonInterleavedToNonInterleaved(
-        inputs: UnsafeMutableAudioBufferListPointer,
-        outputs: UnsafeMutableAudioBufferListPointer,
+        inputs: UnsafeBufferPointer<AudioBuffer>,
+        outputs: UnsafeBufferPointer<AudioBuffer>,
         gain: Float
     ) -> Bool {
         var hasActiveAudio = false
@@ -243,8 +259,8 @@ enum AudioDSP {
 
     @inline(__always)
     private static func processInterleavedToInterleaved(
-        inputs: UnsafeMutableAudioBufferListPointer,
-        outputs: UnsafeMutableAudioBufferListPointer,
+        inputs: UnsafeBufferPointer<AudioBuffer>,
+        outputs: UnsafeBufferPointer<AudioBuffer>,
         format: AudioTapFormat,
         gain: Float
     ) -> Bool {
@@ -324,8 +340,8 @@ enum AudioDSP {
 
     @inline(__always)
     private static func processNonInterleavedToInterleaved(
-        inputs: UnsafeMutableAudioBufferListPointer,
-        outputs: UnsafeMutableAudioBufferListPointer,
+        inputs: UnsafeBufferPointer<AudioBuffer>,
+        outputs: UnsafeBufferPointer<AudioBuffer>,
         format: AudioTapFormat,
         gain: Float
     ) -> Bool {
@@ -404,8 +420,8 @@ enum AudioDSP {
 
     @inline(__always)
     private static func processInterleavedToNonInterleaved(
-        inputs: UnsafeMutableAudioBufferListPointer,
-        outputs: UnsafeMutableAudioBufferListPointer,
+        inputs: UnsafeBufferPointer<AudioBuffer>,
+        outputs: UnsafeBufferPointer<AudioBuffer>,
         format: AudioTapFormat,
         gain: Float
     ) -> Bool {
@@ -493,16 +509,15 @@ enum AudioDSP {
 
 /// Top-level `nonisolated` C callback registered via `AudioDeviceCreateIOProcID`.
 ///
-/// Using a `@convention(c)` function pointer instead of `AudioDeviceCreateIOProcIDWithBlock`:
-/// 1. Prevents Swift 6 from inferring `@MainActor` isolation on a closure created inside
-///    `@MainActor AudioTapManager`, avoiding a guaranteed `_swift_task_reportUnexpectedExecutor`
-///    `SIGTRAP` on CoreAudio's real-time audio thread.
-/// 2. Eliminates Objective-C block trampoline `_swift_retain`/`_swift_release` traffic on every
-///    real-time audio callback.
+/// Using a `@convention(c)` function pointer with a plain `UnsafeMutablePointer<RTControlBlock>`
+/// and direct `UnsafeBufferPointer<AudioBuffer>` indexing guarantees:
+/// 1. Zero `@MainActor` executor checks (`_swift_task_isCurrentExecutor` / `SIGTRAP`).
+/// 2. Zero ARC `_swift_retain`/`_swift_release` traffic on the real-time audio thread.
+/// 3. Zero `_swift_getWitnessTable` metadata-lock calls or resilient `libswiftCoreAudio` dispatch.
 ///
-/// Lifetime invariant: `inClientData` carries an unretained pointer to `TapControl`, which is
-/// strongly held by `AudioTapManager.TapState` until after `AudioDeviceStop` and
-/// `AudioDeviceDestroyIOProcID` have returned synchronously.
+/// Lifetime invariant: `inClientData` points to `TapControl`'s heap-allocated `RTControlBlock`,
+/// which is owned by `AudioTapManager.TapState` until after `AudioDeviceStop` and
+/// `AudioDeviceDestroyIOProcID` return synchronously (via `withExtendedLifetime`).
 nonisolated func mySoundAudioDeviceIOProc(
     _ inDevice: AudioObjectID,
     _ inNow: UnsafePointer<AudioTimeStamp>,
@@ -513,19 +528,27 @@ nonisolated func mySoundAudioDeviceIOProc(
     _ inClientData: UnsafeMutableRawPointer?
 ) -> OSStatus {
     guard let clientData = inClientData else { return noErr }
-    let control = Unmanaged<TapControl>.fromOpaque(clientData).takeUnretainedValue()
-    let vol = control.gain
-    let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
-    let outputs = UnsafeMutableAudioBufferListPointer(outOutputData)
+    let block = clientData.assumingMemoryBound(to: RTControlBlock.self)
+    let gainBitsPtr = UnsafeRawPointer(block)
+        .advanced(by: MemoryLayout<RTControlBlock>.offset(of: \.gainBits)!)
+        .assumingMemoryBound(to: UInt32.self)
+    let vol = Float(bitPattern: mysound_atomic_load_u32(gainBitsPtr))
+    let format = block.pointee.format
+
+    let inputs = AudioDSP.audioBuffers(from: inInputData)
+    let outputs = AudioDSP.audioBuffers(from: UnsafePointer(outOutputData))
 
     let hasActiveAudio = AudioDSP.processAudioBuffers(
         inputs: inputs,
         outputs: outputs,
-        format: control.format,
+        format: format,
         gain: vol
     )
     if hasActiveAudio {
-        control.recordActivity()
+        let ticksPtr = UnsafeMutableRawPointer(block)
+            .advanced(by: MemoryLayout<RTControlBlock>.offset(of: \.lastActiveTicks)!)
+            .assumingMemoryBound(to: UInt64.self)
+        mysound_atomic_store_u64(ticksPtr, mach_absolute_time())
     }
     return noErr
 }

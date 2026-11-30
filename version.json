@@ -1,5 +1,5 @@
 {
-  "version": "2.0.0",
+  "version": "2.1.0",
   "downloadUrl": "https://github.com/xuanmn/MySound/releases/latest/download/MySound.zip",
-  "releaseNotes": "v2.0.0 - Streamlined CoreAudio HAL engine with lock-free per-tap control blocks, event-driven zero-idle-wakeup process & device monitoring, persistent pre-mute volume restoration across pause/resume, hardened atomic in-app updater, and full Swift 6 strict concurrency compliance."
+  "releaseNotes": "v2.1.0 - True zero-overhead real-time C IOProc & multi-layout SIMD DSP (interleaved/non-interleaved/downmix), relaxed C atomics & OSAllocatedUnfairLock thread safety, coreaudiod/wake/sample-rate HAL recovery, independent master mute & fixed-gain device support, strict process/helper isolation, and hardened in-app updater with live download progress."
 }

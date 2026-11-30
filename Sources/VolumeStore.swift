@@ -144,18 +144,50 @@ final class AudioActivityTracker: Sendable {
 // MARK: - Per-Tap Real-Time Control Block
 // =============================================================================
 
-/// `TapControl` holds the state the real-time IO proc needs for a single tap, without locks or hashing.
+/// Plain-data real-time control block allocated at a stable heap address and passed directly
+/// as `inClientData` to `AudioDeviceCreateIOProcID`.
+///
+/// Holding only scalar/value fields (no Swift class references) lets `mySoundAudioDeviceIOProc`
+/// read gain, read immutable format metadata, and publish activity timestamps with zero ARC
+/// retain/release calls, zero witness-table lookups, zero allocations, and zero locks.
+struct RTControlBlock {
+    var gainBits: UInt32
+    var lastActiveTicks: UInt64
+    let format: AudioTapFormat
+}
+
+/// `TapControl` owns the heap-allocated `RTControlBlock` for a single process tap.
 ///
 /// Memory Safety:
-/// - `gainBits` and `lastActiveTicks` are accessed strictly via C11/Clang relaxed atomics (`RTAtomics.h`),
-///   preventing compiler tearing/hoisting and data-race UB under `-O -whole-module-optimization`.
-/// - `format` is an immutable value initialized before `AudioDeviceCreateIOProcIDWithBlock`.
+/// - `gainBits` and `lastActiveTicks` inside `rtBlock` are accessed strictly via C11/Clang
+///   relaxed atomics (`RTAtomics.h`) through raw byte offsets, preventing compiler tearing,
+///   Swift exclusivity issues, and data-race UB under `-O -whole-module-optimization`.
+/// - `format` is an immutable value initialized before `AudioDeviceCreateIOProcID`.
 final class TapControl: @unchecked Sendable {
-    private let gainBits = UnsafeMutablePointer<UInt32>.allocate(capacity: 1)
-    private let lastActiveTicks = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+    private let rtBlock = UnsafeMutablePointer<RTControlBlock>.allocate(capacity: 1)
+
+    /// Raw pointer passed directly as `inClientData` to `AudioDeviceCreateIOProcID`.
+    /// Valid for the entire lifetime of `TapControl` (extended across stop/destroy via `withExtendedLifetime`).
+    var rtClientData: UnsafeMutableRawPointer {
+        UnsafeMutableRawPointer(rtBlock)
+    }
 
     /// Verified input/output Float32 buffer layout for this tap's aggregate device.
-    let format: AudioTapFormat
+    var format: AudioTapFormat {
+        rtBlock.pointee.format
+    }
+
+    private var gainBitsPointer: UnsafeMutablePointer<UInt32> {
+        UnsafeMutableRawPointer(rtBlock)
+            .advanced(by: MemoryLayout<RTControlBlock>.offset(of: \.gainBits)!)
+            .assumingMemoryBound(to: UInt32.self)
+    }
+
+    private var lastActiveTicksPointer: UnsafeMutablePointer<UInt64> {
+        UnsafeMutableRawPointer(rtBlock)
+            .advanced(by: MemoryLayout<RTControlBlock>.offset(of: \.lastActiveTicks)!)
+            .assumingMemoryBound(to: UInt64.self)
+    }
 
     /// Precomputed conversion factor from `mach_absolute_time()` ticks to seconds.
     private static let ticksToSeconds: Double = {
@@ -166,37 +198,33 @@ final class TapControl: @unchecked Sendable {
     }()
 
     init(gain: Float, format: AudioTapFormat = .defaultNonInterleavedStereo) {
-        self.format = format
-        gainBits.initialize(to: gain.bitPattern)
-        lastActiveTicks.initialize(to: 0)
+        rtBlock.initialize(to: RTControlBlock(gainBits: gain.bitPattern, lastActiveTicks: 0, format: format))
         // Resolve lazy static on setup thread so RT thread never hits dispatch_once.
         _ = Self.ticksToSeconds
     }
 
     deinit {
-        gainBits.deinitialize(count: 1)
-        gainBits.deallocate()
-        lastActiveTicks.deinitialize(count: 1)
-        lastActiveTicks.deallocate()
+        rtBlock.deinitialize(count: 1)
+        rtBlock.deallocate()
     }
 
-    /// Current linear gain (0.0...1.0). Safe to read atomically from the RT thread.
+    /// Current linear gain (0.0...1.0). Safe to read/write atomically across threads.
     var gain: Float {
-        get { Float(bitPattern: mysound_atomic_load_u32(gainBits)) }
-        set { mysound_atomic_store_u32(gainBits, newValue.bitPattern) }
+        get { Float(bitPattern: mysound_atomic_load_u32(gainBitsPointer)) }
+        set { mysound_atomic_store_u32(gainBitsPointer, newValue.bitPattern) }
     }
 
     /// Records that the tapped process produced audible sound right now.
-    /// Safe to call from the real-time audio thread: single relaxed atomic store, zero locks, zero allocations.
+    /// Safe to call from any thread: single relaxed atomic store, zero locks, zero allocations.
     @inline(__always)
     func recordActivity() {
-        mysound_atomic_store_u64(lastActiveTicks, mach_absolute_time())
+        mysound_atomic_store_u64(lastActiveTicksPointer, mach_absolute_time())
     }
 
     /// Checks if the process produced audio within the specified time window (in seconds).
     func isAudioActive(window: TimeInterval) -> Bool {
         guard window >= 0 else { return false }
-        let last = mysound_atomic_load_u64(lastActiveTicks)
+        let last = mysound_atomic_load_u64(lastActiveTicksPointer)
         guard last > 0 else { return false }
         let now = mach_absolute_time()
         guard now >= last else { return false }

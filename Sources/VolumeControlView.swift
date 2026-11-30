@@ -127,8 +127,12 @@ class AppManager: ObservableObject {
         if let terminatedApp = notification?.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
            notification?.name == NSWorkspace.didTerminateApplicationNotification {
             let pid = terminatedApp.processIdentifier
-            AudioTapManager.shared.removeTap(for: pid, keepVolume: false)
-            VolumeStore.shared.remove(pid)
+            // Only remove tap/volume on termination of a regular GUI app (or direct tap owner).
+            // Helper .app terminations (e.g., closing a Chrome tab) must never wipe a live parent's tap/mute state.
+            if terminatedApp.activationPolicy == .regular || AudioTapManager.shared.activeTaps[pid] != nil {
+                AudioTapManager.shared.removeTap(for: pid, keepVolume: false)
+                VolumeStore.shared.remove(pid)
+            }
         }
         scheduleAppsUpdate(immediate: false)
     }

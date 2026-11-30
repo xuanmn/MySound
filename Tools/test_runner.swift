@@ -108,10 +108,11 @@ func testTapControlAndConcurrency() {
     print("  ✅ Passed testTapControlAndConcurrency")
 }
 
-/// Helper to build a temporary AudioBufferList for unit testing AudioDSP without CoreAudio hardware.
+/// Helper to build a temporary AudioBufferList and pass a zero-overhead `UnsafeBufferPointer<AudioBuffer>`
+/// view (matching the exact `AudioDSP.audioBuffers(from:)` path used inside `mySoundAudioDeviceIOProc`).
 func withAudioBufferList(
     buffers: [AudioBuffer],
-    _ body: (UnsafeMutableAudioBufferListPointer) -> Void
+    _ body: (UnsafePointer<AudioBufferList>, UnsafeMutablePointer<AudioBufferList>, UnsafeBufferPointer<AudioBuffer>) -> Void
 ) {
     let abl = AudioBufferList.allocate(maximumBuffers: max(1, buffers.count))
     defer { free(abl.unsafeMutablePointer) }
@@ -119,7 +120,17 @@ func withAudioBufferList(
     for (idx, buf) in buffers.enumerated() {
         abl[idx] = buf
     }
-    body(abl)
+    let view = AudioDSP.audioBuffers(from: abl.unsafePointer)
+    body(abl.unsafePointer, abl.unsafeMutablePointer, view)
+}
+
+func withAudioBufferList(
+    buffers: [AudioBuffer],
+    _ body: (UnsafeBufferPointer<AudioBuffer>) -> Void
+) {
+    withAudioBufferList(buffers: buffers) { _, _, view in
+        body(view)
+    }
 }
 
 func testAudioDSPAllLayouts() {
@@ -393,17 +404,17 @@ func testOffMainRuntimeConcurrencySafety() {
                             AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: ol.baseAddress),
                             AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: or.baseAddress)
                         ]
-                        withAudioBufferList(buffers: inBufs) { inputs in
-                            withAudioBufferList(buffers: outBufs) { outputs in
+                        withAudioBufferList(buffers: inBufs) { inPtr, _, _ in
+                            withAudioBufferList(buffers: outBufs) { _, outMutPtr, _ in
                                 let status = withExtendedLifetime(control) {
                                     mySoundAudioDeviceIOProc(
                                         0,
                                         &ts,
-                                        inputs.unsafePointer,
+                                        inPtr,
                                         &ts,
-                                        outputs.unsafeMutablePointer,
+                                        outMutPtr,
                                         &ts,
-                                        Unmanaged.passUnretained(control).toOpaque()
+                                        control.rtClientData
                                     )
                                 }
                                 assert(status == noErr, "C IOProc must return noErr")
@@ -428,12 +439,76 @@ func testOffMainRuntimeConcurrencySafety() {
 
     group.wait()
 
-    // 3. Verify TCC permission error classification helper
+    // 3. Verify TCC permission error classification & process-matching isolation (Critical #1)
     assert(AudioTapManager.isPermissionError(OSStatus(kAudioHardwareIllegalOperationError)))
     assert(AudioTapManager.isPermissionError(1701737535))
     assert(AudioTapManager.isPermissionError(-66753))
     assert(!AudioTapManager.isPermissionError(noErr))
     assert(!AudioTapManager.isPermissionError(OSStatus(kAudioHardwareBadDeviceError)))
+
+    assert(AudioTapManager.sanitizedResponsiblePID(-1) == nil, "-1 SPI error must sanitize to nil")
+    assert(AudioTapManager.sanitizedResponsiblePID(0) == nil, "0 PID must sanitize to nil")
+    assert(AudioTapManager.sanitizedResponsiblePID(42) == 42, "Valid PID must pass through")
+
+    // Unrelated failing process (respPID == -1) must never match a target tap
+    assert(!AudioTapManager.shouldMatchAudioProcess(
+        processPID: 500,
+        rawProcessResponsiblePID: -1,
+        processIsRegular: false,
+        responsibleAppIsRegular: false,
+        pidsToMatch: [200],
+        childPIDs: [],
+        processBundleID: "com.apple.daemon",
+        targetBundleID: "com.google.chrome",
+        processPath: "/usr/libexec/daemon",
+        targetBundlePath: "/Applications/Google Chrome.app",
+        targetBundleName: "Google Chrome"
+    ), "Process with -1 respPID must never hijack into unrelated tap")
+
+    // Tapping Terminal (100) must NOT capture a regular GUI app (200) launched from Terminal (respPID == 100)
+    assert(!AudioTapManager.shouldMatchAudioProcess(
+        processPID: 200,
+        rawProcessResponsiblePID: 100,
+        processIsRegular: true,
+        responsibleAppIsRegular: true,
+        pidsToMatch: [100],
+        childPIDs: [],
+        processBundleID: "com.example.game",
+        targetBundleID: "com.apple.terminal",
+        processPath: "/Applications/Game.app/Contents/MacOS/Game",
+        targetBundlePath: "/System/Applications/Utilities/Terminal.app",
+        targetBundleName: "Terminal"
+    ), "Launcher tap must not capture independent regular GUI app")
+
+    // Tapping Chrome (200) must match Chrome's non-regular helper (201, respPID == 200)
+    assert(AudioTapManager.shouldMatchAudioProcess(
+        processPID: 201,
+        rawProcessResponsiblePID: 200,
+        processIsRegular: false,
+        responsibleAppIsRegular: true,
+        pidsToMatch: [200],
+        childPIDs: [201],
+        processBundleID: "com.google.chrome.helper",
+        targetBundleID: "com.google.chrome",
+        processPath: "/Applications/Google Chrome.app/Contents/Frameworks/Helper",
+        targetBundlePath: "/Applications/Google Chrome.app",
+        targetBundleName: "Google Chrome"
+    ), "Target app's own helper must match")
+
+    // Tapping Chrome (200) must NOT match Chrome Canary's non-regular helper (301, owned by Canary 300)
+    assert(!AudioTapManager.shouldMatchAudioProcess(
+        processPID: 301,
+        rawProcessResponsiblePID: 300,
+        processIsRegular: false,
+        responsibleAppIsRegular: true,
+        pidsToMatch: [200],
+        childPIDs: [],
+        processBundleID: "com.google.chrome.canary.helper",
+        targetBundleID: "com.google.chrome",
+        processPath: "/Applications/Google Chrome Canary.app/Contents/Frameworks/Helper",
+        targetBundlePath: "/Applications/Google Chrome.app",
+        targetBundleName: "Google Chrome"
+    ), "Sibling regular app helper must not cross-match")
 
     print("  ✅ Passed testOffMainRuntimeConcurrencySafety")
 }
@@ -480,12 +555,17 @@ func testUpdateVersionAndURLValidation() {
     assert(!UpdateManager.isVersionNewer(newVersion: "2.0.0-beta..1", currentVersion: "2.0.0-alpha.1"), "Malformed empty prerelease segment must be rejected")
     assert(!UpdateManager.isVersionNewer(newVersion: "2.0.0-1", currentVersion: "2.0.0-+1"), "Signed +1 is non-numeric and therefore higher precedence than numeric 1")
 
-    // Trusted HTTPS update URL validation (including traversal rejection)
+    // Trusted HTTPS update URL validation (including raw & percent-encoded traversal, userinfo, and port checks)
     assert(UpdateManager.isTrustedUpdateURL(URL(string: "https://github.com/xuanmn/MySound/releases/latest/download/MySound.zip")!))
+    assert(UpdateManager.isTrustedUpdateURL(URL(string: "https://github.com:443/xuanmn/MySound/releases/latest/download/MySound.zip")!))
     assert(UpdateManager.isTrustedUpdateURL(URL(string: "https://objects.githubusercontent.com/github-production-release-asset/MySound.zip")!))
     assert(!UpdateManager.isTrustedUpdateURL(URL(string: "http://github.com/xuanmn/MySound/releases/latest/download/MySound.zip")!))
     assert(!UpdateManager.isTrustedUpdateURL(URL(string: "https://github.com/otheruser/MySound/releases/latest/download/MySound.zip")!))
     assert(!UpdateManager.isTrustedUpdateURL(URL(string: "https://github.com/xuanmn/MySound/../../otheruser/MySound/releases/latest/download/MySound.zip")!))
+    assert(!UpdateManager.isTrustedUpdateURL(URL(string: "https://github.com/xuanmn/MySound/%2e%2e/%2e%2e/evil/repo/MySound.zip")!))
+    assert(!UpdateManager.isTrustedUpdateURL(URL(string: "https://github.com/xuanmn/MySound/..%2f..%2fevil/repo/MySound.zip")!))
+    assert(!UpdateManager.isTrustedUpdateURL(URL(string: "https://user:pass@github.com/xuanmn/MySound/releases/latest/download/MySound.zip")!))
+    assert(!UpdateManager.isTrustedUpdateURL(URL(string: "https://github.com:8443/xuanmn/MySound/releases/latest/download/MySound.zip")!))
     assert(!UpdateManager.isTrustedUpdateURL(URL(string: "https://evil.example.com/MySound.zip")!))
     assert(!UpdateManager.isTrustedUpdateURL(URL(string: "file:///Applications/Calculator.app")!))
     print("  ✅ Passed testUpdateVersionAndURLValidation")

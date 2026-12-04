@@ -551,7 +551,7 @@ nonisolated func mySoundAudioDeviceIOProc(
     _ inOutputTime: UnsafePointer<AudioTimeStamp>,
     _ inClientData: UnsafeMutableRawPointer?
 ) -> OSStatus {
-    guard let clientData = inClientData else { return noErr }
+    guard let clientData = inClientData else { return 0 } // OSStatus(0) == noErr without Darwin getter dispatch
     let block = clientData.assumingMemoryBound(to: RTControlBlock.self)
     let gainBitsPtr = UnsafeRawPointer(block)
         .advanced(by: MemoryLayout<RTControlBlock>.offset(of: \.gainBits)!)
@@ -575,5 +575,5 @@ nonisolated func mySoundAudioDeviceIOProc(
             .assumingMemoryBound(to: UInt64.self)
         mysound_atomic_store_u64(ticksPtr, mach_absolute_time())
     }
-    return noErr
+    return 0 // OSStatus(0) == noErr
 }

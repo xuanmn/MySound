@@ -43,10 +43,20 @@ struct AudioStreamLayout: Sendable, Equatable {
 struct AudioTapFormat: Sendable, Equatable {
     let input: AudioStreamLayout
     let output: AudioStreamLayout
+    /// Number of leading `AudioBuffer` slots in `inInputData` belonging to the physical sub-device's
+    /// disabled microphone/loopback input streams on duplex output devices (0 for output-only devices).
+    let inputBufferOffset: Int
+
+    init(input: AudioStreamLayout, output: AudioStreamLayout, inputBufferOffset: Int = 0) {
+        self.input = input
+        self.output = output
+        self.inputBufferOffset = max(0, inputBufferOffset)
+    }
 
     static let defaultNonInterleavedStereo = AudioTapFormat(
         input: AudioStreamLayout(isNonInterleaved: true, channelsPerFrame: 2),
-        output: AudioStreamLayout(isNonInterleaved: true, channelsPerFrame: 2)
+        output: AudioStreamLayout(isNonInterleaved: true, channelsPerFrame: 2),
+        inputBufferOffset: 0
     )
 }
 
@@ -79,6 +89,20 @@ enum AudioDSP {
             .advanced(by: offset)
             .assumingMemoryBound(to: AudioBuffer.self)
         return UnsafeBufferPointer(start: firstBuf, count: count)
+    }
+
+    /// Slices an `UnsafeBufferPointer<AudioBuffer>` starting at `offset` with zero witness-table
+    /// or runtime overhead, skipping disabled physical sub-device input buffers on duplex devices.
+    @inline(__always)
+    static func sliceBuffers(
+        _ buffers: UnsafeBufferPointer<AudioBuffer>,
+        from offset: Int
+    ) -> UnsafeBufferPointer<AudioBuffer> {
+        guard offset > 0 else { return buffers }
+        guard offset < buffers.count, let base = buffers.baseAddress else {
+            return UnsafeBufferPointer(start: nil, count: 0)
+        }
+        return UnsafeBufferPointer(start: base.advanced(by: offset), count: buffers.count - offset)
     }
 
     @inline(__always)
@@ -535,7 +559,8 @@ nonisolated func mySoundAudioDeviceIOProc(
     let vol = Float(bitPattern: mysound_atomic_load_u32(gainBitsPtr))
     let format = block.pointee.format
 
-    let inputs = AudioDSP.audioBuffers(from: inInputData)
+    let allInputs = AudioDSP.audioBuffers(from: inInputData)
+    let inputs = AudioDSP.sliceBuffers(allInputs, from: format.inputBufferOffset)
     let outputs = AudioDSP.audioBuffers(from: UnsafePointer(outOutputData))
 
     let hasActiveAudio = AudioDSP.processAudioBuffers(

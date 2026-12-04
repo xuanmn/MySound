@@ -9,7 +9,7 @@ import Foundation
 ///
 /// All file I/O (rotation, writes) is dispatched to a private serial queue so callers
 /// are never blocked by disk latency.
-final class AppLogger: @unchecked Sendable {
+final class AppLogger: Sendable {
     static let shared = AppLogger()
     private let logFileURL: URL?
 
@@ -44,9 +44,9 @@ final class AppLogger: @unchecked Sendable {
                 try? FileManager.default.moveItem(at: url, to: backupURL)
             }
             if let handle = try? FileHandle(forWritingTo: url) {
-                handle.seekToEndOfFile()
-                handle.write(data)
-                try? handle.close()
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: data)
             } else {
                 try? data.write(to: url)
             }

@@ -10,11 +10,11 @@ This skill guides the automated compilation, code-signing, packaging, and versio
 ## Workflow
 
 ### 1. Update Version Information & Commit Conventions
-If cutting a new release, bump the version string and release notes in [version.json](file:///Users/xuanmn/Developer/MySound/version.json):
+If cutting a new release, bump the version string, pin `downloadUrl` to the matching release tag, and update release notes in [version.json](file:///Users/xuanmn/Developer/MySound/version.json):
 ```json
 {
-  "version": "1.5.0",
-  "downloadUrl": "https://github.com/xuanmn/MySound/releases/latest/download/MySound.zip",
+  "version": "2.1.1",
+  "downloadUrl": "https://github.com/xuanmn/MySound/releases/download/v2.1.1/MySound.zip",
   "releaseNotes": "Summary of changes..."
 }
 ```

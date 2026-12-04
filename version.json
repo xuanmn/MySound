@@ -1,5 +1,5 @@
 {
   "version": "2.1.0",
-  "downloadUrl": "https://github.com/xuanmn/MySound/releases/latest/download/MySound.zip",
+  "downloadUrl": "https://github.com/xuanmn/MySound/releases/download/v2.1.0/MySound.zip",
   "releaseNotes": "v2.1.0 - True zero-overhead real-time C IOProc & multi-layout SIMD DSP (interleaved/non-interleaved/downmix), relaxed C atomics & OSAllocatedUnfairLock thread safety, coreaudiod/wake/sample-rate HAL recovery, independent master mute & fixed-gain device support, strict process/helper isolation, and hardened in-app updater with live download progress."
 }

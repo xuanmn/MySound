@@ -92,25 +92,38 @@ func createAggregateDevice(tapUID: String, outputUID: String) throws -> AudioDev
             id: "vdsp_gain_scaling",
             title: "In-Place Vectorized Audio Gain Scaling with vDSP",
             category: "Signal Processing",
-            summary: "Applies volume scaling directly to raw PCM audio sample buffers on the real-time audio thread without memory allocation.",
+            summary: "Applies volume scaling directly to raw PCM audio sample buffers on the real-time audio thread without memory allocation or Swift witness-table dispatch.",
             code: #"""
 import Foundation
 import CoreAudio
 import Accelerate
 
+/// Zero-overhead AudioBufferList view avoiding resilient libswiftCoreAudio
+/// `UnsafeMutableAudioBufferListPointer` metadata/witness-table calls on the RT thread.
+@inline(__always)
+func audioBuffers(from listPtr: UnsafePointer<AudioBufferList>) -> UnsafeBufferPointer<AudioBuffer> {
+    let count = Int(listPtr.pointee.mNumberBuffers)
+    guard count > 0 else { return UnsafeBufferPointer(start: nil, count: 0) }
+    let offset = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers)!
+    let firstBuf = UnsafeRawPointer(listPtr)
+        .advanced(by: offset)
+        .assumingMemoryBound(to: AudioBuffer.self)
+    return UnsafeBufferPointer(start: firstBuf, count: count)
+}
+
 /// Scales audio buffers in-place using Accelerate's SIMD vDSP_vsmul.
-/// Real-Time Safe: Zero heap allocations, zero locks, zero Obj-C calls.
+/// Real-Time Safe: Zero heap allocations, zero locks, zero Obj-C or Swift runtime calls.
 func applyVolumeGain(
     bufferList: UnsafeMutablePointer<AudioBufferList>,
     volumeScalar: Float
 ) {
-    var gain = max(0.0, min(1.0, volumeScalar))
-    let bufferCount = Int(bufferList.pointee.mNumberBuffers)
-    let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
+    var gain = volumeScalar.isFinite ? max(0.0, min(1.0, volumeScalar)) : 0.0
+    let buffers = audioBuffers(from: UnsafePointer(bufferList))
 
-    for i in 0..<bufferCount {
+    for i in 0..<buffers.count {
         guard let rawSamples = buffers[i].mData else { continue }
         let sampleCount = Int(buffers[i].mDataByteSize) / MemoryLayout<Float>.size
+        guard sampleCount > 0 else { continue }
         let floatSamples = rawSamples.assumingMemoryBound(to: Float.self)
 
         // Multiply vector floatSamples by scalar gain in-place
@@ -125,6 +138,7 @@ func applyVolumeGain(
 """#,
             keyTakeaways: [
                 "vDSP_vsmul executes in constant time using Apple Silicon NEON SIMD instructions.",
+                "Indexing AudioBufferList via MemoryLayout<AudioBufferList>.offset(of: \\.mBuffers) + UnsafeBufferPointer avoids resilient libswiftCoreAudio and _swift_getWitnessTable runtime calls on the RT thread.",
                 "Zero memory is allocated during execution, preventing audio dropouts and glitches.",
                 "Works for both non-interleaved channels and interleaved buffers with appropriate stride adjustments."
             ]

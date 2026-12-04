@@ -144,10 +144,14 @@ When you enable **Launch at Login** in the gear menu, MySound registers a login 
 
 ## 🏗️ Architecture & Codebase
 
-- [App.swift](file:///Users/xuanmn/Developer/MySound/Sources/App.swift): Application entry point configuring the menu bar item window.
-- [VolumeControlView.swift](file:///Users/xuanmn/Developer/MySound/Sources/VolumeControlView.swift): Main SwiftUI view containing master controls, output device picker, per-app volume sliders, mute all button, and footer shortcuts.
-- [AudioTapManager.swift](file:///Users/xuanmn/Developer/MySound/Sources/AudioTapManager.swift): CoreAudio `CATapDescription` process tap manager handling per-PID audio routing and volume sample multiplication.
-- [UpdateManager.swift](file:///Users/xuanmn/Developer/MySound/Sources/UpdateManager.swift): Release checking and automatic in-app DMG update installer.
+- [Sources/App.swift](Sources/App.swift): Application entry point configuring the menu bar item window and clean tap teardown on quit.
+- [Sources/VolumeControlView.swift](Sources/VolumeControlView.swift): Main SwiftUI view containing master controls, output device picker, per-app volume sliders, mute all button, and footer shortcuts.
+- [Sources/AudioTapManager.swift](Sources/AudioTapManager.swift): CoreAudio `CATapDescription` process tap & aggregate device manager handling per-PID routing, duplex stream isolation, and HAL recovery.
+- [Sources/AudioDSP.swift](Sources/AudioDSP.swift): Zero-allocation real-time C IOProc (`mySoundAudioDeviceIOProc`) and multi-layout SIMD (`vDSP`) gain/downmix DSP.
+- [Sources/VolumeStore.swift](Sources/VolumeStore.swift): `OSAllocatedUnfairLock`-guarded volume/mute persistence store and plain-data `RTControlBlock` (`TapControl`) bridged via [Sources/RTAtomics.h](Sources/RTAtomics.h).
+- [Sources/AudioOutputDevice.swift](Sources/AudioOutputDevice.swift): Output device model and hardware transport/SF Symbol icon mapping.
+- [Sources/UpdateManager.swift](Sources/UpdateManager.swift): Release checking and hardened automatic in-app ZIP update installer.
+- [Sources/AppLogger.swift](Sources/AppLogger.swift): Asynchronous rotating diagnostic logger (`~/Library/Logs/MySound.log`).
 
 ---
 

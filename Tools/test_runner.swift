@@ -59,9 +59,17 @@ func testVolumeStorePersistence() {
     store1.setPersistentVolume(for: "com.spotify.client", volume: 0.65)
     assert(abs((store1.getPersistentVolume(for: "com.spotify.client") ?? 0) - 0.65) < 0.001, "Stored persistent volume should be 0.65")
 
-    // Create a new store instance with same defaults to verify cross-instance persistence
+    // Persist muted state (0.0) alongside companion pre-mute volume across instances
+    store1.setPersistentPreMuteVolume(for: "com.spotify.client", volume: 0.65)
+    store1.setPersistentPreMuteVolume(for: "com.spotify.client", volume: 0.0) // 0 must not overwrite pre-mute level
+    store1.setPersistentVolume(for: "com.spotify.client", volume: 0.0)
+    assert(abs((store1.getPersistentVolume(for: "com.spotify.client") ?? 1.0) - 0.0) < 0.001, "Muted 0.0 must persist")
+    assert(abs((store1.getPersistentPreMuteVolume(for: "com.spotify.client") ?? 0) - 0.65) < 0.001, "Pre-mute volume must remain 0.65")
+
+    // Create a new store instance with same defaults to verify cross-instance persistence (relaunch survival)
     let store2 = VolumeStore(userDefaults: testDefaults)
-    assert(abs((store2.getPersistentVolume(for: "com.spotify.client") ?? 0) - 0.65) < 0.001, "Separate store instance should read persisted 0.65")
+    assert(abs((store2.getPersistentVolume(for: "com.spotify.client") ?? 1.0) - 0.0) < 0.001, "Separate store instance should read persisted muted 0.0")
+    assert(abs((store2.getPersistentPreMuteVolume(for: "com.spotify.client") ?? 0) - 0.65) < 0.001, "Separate store instance should read persisted pre-mute 0.65")
     testDefaults.removePersistentDomain(forName: testSuite)
     print("  ✅ Passed testVolumeStorePersistence")
 }
@@ -372,6 +380,97 @@ func testAudioDSPAllLayouts() {
     }
     assert(outNilInput == [0, 0, 0, 0], "Nil input buffer must zero output buffer")
 
+    // 8. Duplex device inputBufferOffset slicing (Critical #1 regression):
+    //    Case 8a: 2-channel non-interleaved disabled mic (mData == nil at indices 0..1) + stereo non-interleaved tap (indices 2..3)
+    var duplexOutL: [Float] = [9, 9, 9, 9]
+    var duplexOutR: [Float] = [9, 9, 9, 9]
+    let duplexFormat2 = AudioTapFormat(
+        input: AudioStreamLayout(isNonInterleaved: true, channelsPerFrame: 2),
+        output: AudioStreamLayout(isNonInterleaved: true, channelsPerFrame: 2),
+        inputBufferOffset: 2
+    )
+    let duplexControl2 = TapControl(gain: 0.5, format: duplexFormat2)
+    inL.withUnsafeMutableBufferPointer { lPtr in
+        inR.withUnsafeMutableBufferPointer { rPtr in
+            duplexOutL.withUnsafeMutableBufferPointer { ol in
+                duplexOutR.withUnsafeMutableBufferPointer { or in
+                    let inBufs = [
+                        AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: nil), // disabled mic L
+                        AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: nil), // disabled mic R
+                        AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: lPtr.baseAddress), // tap L
+                        AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: rPtr.baseAddress)  // tap R
+                    ]
+                    let outBufs = [
+                        AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: ol.baseAddress),
+                        AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: or.baseAddress)
+                    ]
+                    var ts = AudioTimeStamp()
+                    withAudioBufferList(buffers: inBufs) { inPtr, _, _ in
+                        withAudioBufferList(buffers: outBufs) { _, outMutPtr, _ in
+                            let status = withExtendedLifetime(duplexControl2) {
+                                mySoundAudioDeviceIOProc(0, &ts, inPtr, &ts, outMutPtr, &ts, duplexControl2.rtClientData)
+                            }
+                            assert(status == noErr, "Duplex IOProc must return noErr")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(abs(duplexOutL[0] - 0.5) < 0.0001 && abs(duplexOutR[1] - (-0.4)) < 0.0001, "Duplex offset=2 must scale tap buffers and ignore disabled mic slots")
+
+    //    Case 8b: Live non-nil interleaved mic at index 0 + interleaved stereo tap at index 1 (offset 1)
+    var fakeMic: [Float] = [100.0, -100.0, 100.0, -100.0]
+    var duplexInterleavedOut: [Float] = [9, 9, 9, 9]
+    let duplexFormat1 = AudioTapFormat(
+        input: AudioStreamLayout(isNonInterleaved: false, channelsPerFrame: 2),
+        output: AudioStreamLayout(isNonInterleaved: false, channelsPerFrame: 2),
+        inputBufferOffset: 1
+    )
+    let duplexControl1 = TapControl(gain: 0.5, format: duplexFormat1)
+    fakeMic.withUnsafeMutableBufferPointer { micPtr in
+        interleavedIn.withUnsafeMutableBufferPointer { tapPtr in
+            duplexInterleavedOut.withUnsafeMutableBufferPointer { outPtr in
+                let inBufs = [
+                    AudioBuffer(mNumberChannels: 2, mDataByteSize: 16, mData: micPtr.baseAddress), // sub-device mic
+                    AudioBuffer(mNumberChannels: 2, mDataByteSize: 16, mData: tapPtr.baseAddress)  // tap stereo
+                ]
+                let outBufs = [AudioBuffer(mNumberChannels: 2, mDataByteSize: 16, mData: outPtr.baseAddress)]
+                var ts = AudioTimeStamp()
+                withAudioBufferList(buffers: inBufs) { inPtr, _, _ in
+                    withAudioBufferList(buffers: outBufs) { _, outMutPtr, _ in
+                        _ = withExtendedLifetime(duplexControl1) {
+                            mySoundAudioDeviceIOProc(0, &ts, inPtr, &ts, outMutPtr, &ts, duplexControl1.rtClientData)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(abs(duplexInterleavedOut[0] - 0.4) < 0.0001 && abs(duplexInterleavedOut[1] - (-0.2)) < 0.0001, "Duplex offset=1 must never leak mic audio into output")
+
+    //    Case 8c: Out-of-bounds offset safely zeroes outputs and reports inactive
+    var oobOut: [Float] = [7, 7, 7, 7]
+    let oobFormat = AudioTapFormat(
+        input: AudioStreamLayout(isNonInterleaved: true, channelsPerFrame: 2),
+        output: AudioStreamLayout(isNonInterleaved: true, channelsPerFrame: 1),
+        inputBufferOffset: 5
+    )
+    inL.withUnsafeMutableBufferPointer { lPtr in
+        oobOut.withUnsafeMutableBufferPointer { oPtr in
+            let inBufs = [AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: lPtr.baseAddress)]
+            let outBufs = [AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: oPtr.baseAddress)]
+            withAudioBufferList(buffers: inBufs) { inputs in
+                withAudioBufferList(buffers: outBufs) { outputs in
+                    let sliced = AudioDSP.sliceBuffers(inputs, from: oobFormat.inputBufferOffset)
+                    let active = AudioDSP.processAudioBuffers(inputs: sliced, outputs: outputs, format: oobFormat, gain: 0.5)
+                    assert(!active, "Out-of-bounds offset must report inactive")
+                }
+            }
+        }
+    }
+    assert(oobOut == [0, 0, 0, 0], "Out-of-bounds offset must silence output")
+
     print("  ✅ Passed testAudioDSPAllLayouts")
 }
 
@@ -383,7 +482,8 @@ func testOffMainRuntimeConcurrencySafety() {
     let control = TapControl(gain: 0.5, format: .defaultNonInterleavedStereo)
     let group = DispatchGroup()
 
-    // 1. Run the real C IOProc callback on a high-priority background thread (simulating CoreAudio RT thread)
+    // 1. Run the real C IOProc callback on a high-priority background thread while mutating
+    //    `TapControl.gain` concurrently from another thread (verifies zero TSan data races & zero SIGTRAP)
     group.enter()
     DispatchQueue.global(qos: .userInteractive).async {
         var inL: [Float] = [0.8, -0.4]
@@ -426,6 +526,52 @@ func testOffMainRuntimeConcurrencySafety() {
         }
         assert(abs(outL[0] - 0.4) < 0.0001 && abs(outR[1] - 0.3) < 0.0001, "Off-main C IOProc output mismatch")
         assert(control.isAudioActive(window: 1.0), "Off-main C IOProc must record activity")
+        group.leave()
+    }
+    group.wait()
+
+    // Concurrent RT IOProc + main-style gain scrubbing stress test (TSan race regression)
+    let raceControl = TapControl(gain: 0.5, format: .defaultNonInterleavedStereo)
+    group.enter()
+    DispatchQueue.global(qos: .userInteractive).async {
+        var inL: [Float] = [0.8, -0.4]
+        var inR: [Float] = [0.2, 0.6]
+        var outL: [Float] = [0, 0]
+        var outR: [Float] = [0, 0]
+        var ts = AudioTimeStamp()
+        inL.withUnsafeMutableBufferPointer { il in
+            inR.withUnsafeMutableBufferPointer { ir in
+                outL.withUnsafeMutableBufferPointer { ol in
+                    outR.withUnsafeMutableBufferPointer { or in
+                        let inBufs = [
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: il.baseAddress),
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: ir.baseAddress)
+                        ]
+                        let outBufs = [
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: ol.baseAddress),
+                            AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: or.baseAddress)
+                        ]
+                        withAudioBufferList(buffers: inBufs) { inPtr, _, _ in
+                            withAudioBufferList(buffers: outBufs) { _, outMutPtr, _ in
+                                withExtendedLifetime(raceControl) {
+                                    for _ in 0..<1_000 {
+                                        _ = mySoundAudioDeviceIOProc(0, &ts, inPtr, &ts, outMutPtr, &ts, raceControl.rtClientData)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        group.leave()
+    }
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        for i in 0..<1_000 {
+            raceControl.gain = Float(i % 101) / 100.0
+            _ = raceControl.isAudioActive(window: 1.0)
+        }
         group.leave()
     }
 
@@ -510,6 +656,95 @@ func testOffMainRuntimeConcurrencySafety() {
         targetBundleName: "Google Chrome"
     ), "Sibling regular app helper must not cross-match")
 
+    // Multi-process GUI app (Game.app 200) launched from Terminal/Steam (100):
+    // GameHelper (201) inherits respPID=100 from launcher, but bundleOwner=200 / ancestor=200
+    assert(AudioTapManager.resolveOwnerRegularPID(
+        processPID: 201,
+        processIsRegular: false,
+        bundleOwnerRegularPID: 200,
+        ancestorRegularPID: 200,
+        rawProcessResponsiblePID: 100,
+        responsibleAppIsRegular: true
+    ) == 200, "Bundle/ancestor owner must override inherited launcher respPID")
+
+    // Tapping Game.app (200) MUST match GameHelper (201) despite inherited launcher respPID=100
+    assert(AudioTapManager.shouldMatchAudioProcess(
+        processPID: 201,
+        rawProcessResponsiblePID: 100,
+        processIsRegular: false,
+        responsibleAppIsRegular: true,
+        pidsToMatch: [200],
+        childPIDs: [201],
+        processBundleID: "com.example.game.helper",
+        targetBundleID: "com.example.game",
+        processPath: "/Applications/Game.app/Contents/Helpers/GameHelper",
+        targetBundlePath: "/Applications/Game.app",
+        targetBundleName: "Game",
+        bundleOwnerRegularPID: 200,
+        ancestorRegularPID: 200
+    ), "Launcher-spawned multi-process GUI app must capture its own helpers")
+
+    // Tapping Terminal/Steam (100) must NOT capture GameHelper (201) even though respPID == 100
+    assert(!AudioTapManager.shouldMatchAudioProcess(
+        processPID: 201,
+        rawProcessResponsiblePID: 100,
+        processIsRegular: false,
+        responsibleAppIsRegular: true,
+        pidsToMatch: [100],
+        childPIDs: [],
+        processBundleID: "com.example.game.helper",
+        targetBundleID: "com.apple.terminal",
+        processPath: "/Applications/Game.app/Contents/Helpers/GameHelper",
+        targetBundlePath: "/System/Applications/Utilities/Terminal.app",
+        targetBundleName: "Terminal",
+        bundleOwnerRegularPID: 200,
+        ancestorRegularPID: 200
+    ), "Launcher tap must not capture child GUI app's helper processes")
+
+    // Tapping Terminal (100) MUST still match CLI audio tool (afplay 101) run directly in Terminal
+    assert(AudioTapManager.shouldMatchAudioProcess(
+        processPID: 101,
+        rawProcessResponsiblePID: 100,
+        processIsRegular: false,
+        responsibleAppIsRegular: true,
+        pidsToMatch: [100],
+        childPIDs: [101],
+        processBundleID: nil,
+        targetBundleID: "com.apple.terminal",
+        processPath: "/usr/bin/afplay",
+        targetBundlePath: "/System/Applications/Utilities/Terminal.app",
+        targetBundleName: "Terminal",
+        bundleOwnerRegularPID: nil,
+        ancestorRegularPID: 100
+    ), "Launcher tap should match direct CLI audio tools spawned inside it")
+
+    // Tapping Safari (600) MUST match XPC WebContent (601, launchd parent -> respPID=600 fallback)
+    assert(AudioTapManager.shouldMatchAudioProcess(
+        processPID: 601,
+        rawProcessResponsiblePID: 600,
+        processIsRegular: false,
+        responsibleAppIsRegular: true,
+        pidsToMatch: [600],
+        childPIDs: [],
+        processBundleID: "com.apple.WebKit.WebContent",
+        targetBundleID: "com.apple.Safari",
+        processPath: "/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.WebContent.xpc",
+        targetBundlePath: "/Applications/Safari.app",
+        targetBundleName: "Safari",
+        bundleOwnerRegularPID: nil,
+        ancestorRegularPID: nil
+    ), "XPC WebContent helper must resolve via responsiblePID fallback")
+
+    // Helper-exit teardown protection & active-tap subset refresh guards
+    assert(AudioTapManager.shouldBlockHelperTerminationRemoval(targetPID: 201, mainPID: 200, keepVolume: false, isMainAppRunning: true), "Exiting helper must not remove still-running parent tap")
+    assert(!AudioTapManager.shouldBlockHelperTerminationRemoval(targetPID: 200, mainPID: 200, keepVolume: false, isMainAppRunning: true), "Exiting main app must be allowed to tear down tap")
+    assert(!AudioTapManager.shouldBlockHelperTerminationRemoval(targetPID: 201, mainPID: 200, keepVolume: true, isMainAppRunning: true), "keepVolume teardown (idle/device switch) must not be blocked")
+    assert(!AudioTapManager.shouldBlockHelperTerminationRemoval(targetPID: 201, mainPID: 200, keepVolume: false, isMainAppRunning: false), "Dead parent must allow cleanup")
+
+    assert(!AudioTapManager.shouldRecreateTapForObjectIDChange(existingObjectIDs: [10, 11], currentObjectIDs: [10]), "Shrinking helper set (tab closed) must NOT trigger tap rebuild glitch")
+    assert(!AudioTapManager.shouldRecreateTapForObjectIDChange(existingObjectIDs: [10, 11], currentObjectIDs: []), "Empty current set must NOT rebuild tap")
+    assert(AudioTapManager.shouldRecreateTapForObjectIDChange(existingObjectIDs: [10], currentObjectIDs: [10, 12]), "Newly spawned audio object ID MUST rebuild tap to capture new stream")
+
     print("  ✅ Passed testOffMainRuntimeConcurrencySafety")
 }
 
@@ -568,6 +803,31 @@ func testUpdateVersionAndURLValidation() {
     assert(!UpdateManager.isTrustedUpdateURL(URL(string: "https://github.com:8443/xuanmn/MySound/releases/latest/download/MySound.zip")!))
     assert(!UpdateManager.isTrustedUpdateURL(URL(string: "https://evil.example.com/MySound.zip")!))
     assert(!UpdateManager.isTrustedUpdateURL(URL(string: "file:///Applications/Calculator.app")!))
+
+    // Extracted bundle version validation (blocks stale-latest downgrade loops during CI release windows)
+    assert(UpdateManager.isExtractedVersionAcceptable(extractedVersion: "2.1.1", currentVersion: "2.1.0", expectedVersion: "2.1.1"))
+    assert(!UpdateManager.isExtractedVersionAcceptable(extractedVersion: "2.1.0", currentVersion: "2.1.0", expectedVersion: "2.1.1"), "Same version must be rejected")
+    assert(!UpdateManager.isExtractedVersionAcceptable(extractedVersion: "2.0.0", currentVersion: "2.1.0", expectedVersion: "2.1.1"), "Downgrade must be rejected")
+    assert(!UpdateManager.isExtractedVersionAcceptable(extractedVersion: "2.1.1", currentVersion: "2.1.0", expectedVersion: "2.2.0"), "Stale bundle older than expected version must be rejected")
+    assert(!UpdateManager.isExtractedVersionAcceptable(extractedVersion: nil, currentVersion: "2.1.0", expectedVersion: "2.1.1"), "Missing version must be rejected")
+
+    // Versioned download URL pinning
+    let latestURL = URL(string: "https://github.com/xuanmn/MySound/releases/latest/download/MySound.zip")!
+    let pinnedURL = UpdateManager.resolvedDownloadURL(from: latestURL, expectedVersion: "v2.1.1")
+    assert(pinnedURL.absoluteString == "https://github.com/xuanmn/MySound/releases/download/v2.1.1/MySound.zip", "Latest URL must pin to versioned tag when SemVer is known")
+
+    // Signing identity continuity checks (Developer ID TeamIdentifier enforcement vs ad-hoc upgrades)
+    let adhocInfo = "Identifier=com.xuanmn.mysound\nSignature=adhoc\nTeamIdentifier=not set\n"
+    let devTeamA = "Identifier=com.xuanmn.mysound\nAuthority=Developer ID Application: Alice (TEAMAAA111)\nTeamIdentifier=TEAMAAA111\n"
+    let devTeamB = "Identifier=com.xuanmn.mysound\nAuthority=Developer ID Application: Mallory (TEAMBBB222)\nTeamIdentifier=TEAMBBB222\n"
+    assert(UpdateManager.parseTeamIdentifier(fromCodesignOutput: adhocInfo) == nil)
+    assert(UpdateManager.parseTeamIdentifier(fromCodesignOutput: devTeamA) == "TEAMAAA111")
+    assert(UpdateManager.isSigningIdentityCompatible(currentCodesignOutput: adhocInfo, candidateCodesignOutput: adhocInfo), "Ad-hoc -> Ad-hoc allowed")
+    assert(UpdateManager.isSigningIdentityCompatible(currentCodesignOutput: adhocInfo, candidateCodesignOutput: devTeamA), "Ad-hoc -> Developer ID upgrade allowed")
+    assert(UpdateManager.isSigningIdentityCompatible(currentCodesignOutput: devTeamA, candidateCodesignOutput: devTeamA), "Same Developer ID TeamIdentifier allowed")
+    assert(!UpdateManager.isSigningIdentityCompatible(currentCodesignOutput: devTeamA, candidateCodesignOutput: adhocInfo), "Developer ID -> Ad-hoc downgrade must be rejected")
+    assert(!UpdateManager.isSigningIdentityCompatible(currentCodesignOutput: devTeamA, candidateCodesignOutput: devTeamB), "Mismatched Developer ID TeamIdentifier must be rejected")
+
     print("  ✅ Passed testUpdateVersionAndURLValidation")
 }
 

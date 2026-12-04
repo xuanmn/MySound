@@ -360,42 +360,49 @@ class UpdateManager: ObservableObject {
         return candidateTeam == currentTeam
     }
 
-    /// Runs an external tool asynchronously without blocking @MainActor, capturing exit status, stdout, and stderr.
+    /// Runs an external tool asynchronously off both `@MainActor` and the Swift cooperative pool,
+    /// capturing exit status, stdout, and stderr without pipe-buffer deadlocks.
     private nonisolated static func runProcessCapture(
         executablePath: String,
         arguments: [String]
     ) async throws -> (status: Int32, stdout: String, stderr: String) {
-        try await Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executablePath)
-            process.arguments = arguments
-
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
-
-            try process.run()
-
-            // Drain stderr concurrently while reading stdout so neither pipe buffer can stall the child.
-            let stderrDataBox = OSAllocatedUnfairLock(initialState: Data())
-            let stderrGroup = DispatchGroup()
-            stderrGroup.enter()
+        try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
-                let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                stderrDataBox.withLock { $0 = data }
-                stderrGroup.leave()
+                do {
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: executablePath)
+                    process.arguments = arguments
+
+                    let stdoutPipe = Pipe()
+                    let stderrPipe = Pipe()
+                    process.standardOutput = stdoutPipe
+                    process.standardError = stderrPipe
+
+                    try process.run()
+
+                    // Drain stderr concurrently while reading stdout so neither pipe buffer can stall the child.
+                    let stderrDataBox = OSAllocatedUnfairLock(initialState: Data())
+                    let stderrGroup = DispatchGroup()
+                    stderrGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                        stderrDataBox.withLock { $0 = data }
+                        stderrGroup.leave()
+                    }
+
+                    let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    stderrGroup.wait()
+                    process.waitUntilExit()
+
+                    let stderrData = stderrDataBox.withLock { $0 }
+                    let stdoutStr = String(data: stdoutData, encoding: .utf8) ?? ""
+                    let stderrStr = String(data: stderrData, encoding: .utf8) ?? ""
+                    continuation.resume(returning: (process.terminationStatus, stdoutStr, stderrStr))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
-
-            let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            stderrGroup.wait()
-            process.waitUntilExit()
-
-            let stderrData = stderrDataBox.withLock { $0 }
-            let stdoutStr = String(data: stdoutData, encoding: .utf8) ?? ""
-            let stderrStr = String(data: stderrData, encoding: .utf8) ?? ""
-            return (process.terminationStatus, stdoutStr, stderrStr)
-        }.value
+        }
     }
 
     /// Runs an external tool asynchronously without blocking @MainActor.

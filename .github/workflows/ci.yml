@@ -38,10 +38,27 @@ jobs:
       - name: Compile and Package MySound
         run: ./build.sh
 
+      - name: Run Unit Tests under ThreadSanitizer
+        run: |
+          SDK_PATH=$(xcrun --sdk macosx --show-sdk-path)
+          swiftc -Onone -sanitize=thread -swift-version 6 -strict-concurrency=complete -sdk "$SDK_PATH" \
+            -import-objc-header Sources/RTAtomics.h \
+            -o build/test_runner_tsan \
+            Sources/AppLogger.swift \
+            Sources/AudioDSP.swift \
+            Sources/VolumeStore.swift \
+            Sources/AudioOutputDevice.swift \
+            Sources/AudioTapManager.swift \
+            Sources/VolumeControlView.swift \
+            Sources/UpdateManager.swift \
+            Tools/test_runner.swift \
+            -target arm64-apple-macos14.2
+          build/test_runner_tsan
+
       - name: Build and Smoke-Test CoreAudio MCP Server
         run: ./Tools/coreaudio-mcp/test.sh
 
-      - name: Verify generated artifacts & architecture
+      - name: Verify generated artifacts, entitlements & RT-safety
         run: |
           test -f build/MySound.app/Contents/MacOS/MySound
           test -f build/MySound.dmg
@@ -50,7 +67,19 @@ jobs:
           lipo -info build/MySound.app/Contents/MacOS/MySound
           echo "Signature & entitlements check:"
           codesign --verify --deep --strict build/MySound.app
-          codesign -d --entitlements - --xml build/MySound.app
+          ENT_XML=$(codesign -d --entitlements - --xml build/MySound.app)
+          echo "$ENT_XML"
+          grep -q "com.apple.security.system-audio-capture" <<< "$ENT_XML"
+          echo "RT-safety IOProc disassembly check:"
+          IOPROC_SYM=$(nm build/MySound.app/Contents/MacOS/MySound | awk '/AudioDeviceIOProc/ && ($2 == "t" || $2 == "T") && !/FTo$/ {print $3; exit}')
+          test -n "$IOPROC_SYM"
+          CALLS=$(otool -tvV -p "$IOPROC_SYM" build/MySound.app/Contents/MacOS/MySound | awk '/^[0-9a-f]/ && NR>2 && $2 ~ /^bl$/ {print $NF}' | sort -u)
+          echo "$CALLS"
+          BAD_CALLS=$(echo "$CALLS" | grep -v -E '^(_bzero|_memset|_mach_absolute_time|_vDSP_|___stack_chk_fail)$' || true)
+          if [ -n "$BAD_CALLS" ]; then
+            echo "::error::Non-RT-safe symbol calls detected in mySoundAudioDeviceIOProc: $BAD_CALLS"
+            exit 1
+          fi
 
       - name: Upload Build Artifacts (Testing)
         uses: actions/upload-artifact@v7

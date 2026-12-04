@@ -22,9 +22,11 @@ final class VolumeStore: @unchecked Sendable {
         var volumes: [pid_t: Float] = [:]
         var preMuteVolumes: [pid_t: Double] = [:]
         var persistentVolumes: [String: Double] = [:]
+        var persistentPreMuteVolumes: [String: Double] = [:]
     }
 
     private static let userDefaultsKey = "MySound_SavedAppVolumes"
+    private static let preMuteUserDefaultsKey = "MySound_SavedPreMuteVolumes"
     private let userDefaults: UserDefaults
     private let persistenceQueue = DispatchQueue(label: "com.xuanmn.mysound.volumestore.persistence")
     private let lock: OSAllocatedUnfairLock<State>
@@ -38,6 +40,15 @@ final class VolumeStore: @unchecked Sendable {
                     initialState.persistentVolumes[key] = val
                 } else if let num = rawValue as? NSNumber {
                     initialState.persistentVolumes[key] = num.doubleValue
+                }
+            }
+        }
+        if let preMuteDict = userDefaults.dictionary(forKey: Self.preMuteUserDefaultsKey) {
+            for (key, rawValue) in preMuteDict {
+                if let val = rawValue as? Double, val > 0.001 {
+                    initialState.persistentPreMuteVolumes[key] = val
+                } else if let num = rawValue as? NSNumber, num.doubleValue > 0.001 {
+                    initialState.persistentPreMuteVolumes[key] = num.doubleValue
                 }
             }
         }
@@ -86,15 +97,36 @@ final class VolumeStore: @unchecked Sendable {
         lock.withLock { $0.persistentVolumes[bundleID] }
     }
 
-    /// Saves the persistent volume scalar (0.0...1.0) for a given bundle identifier in memory and UserDefaults.
-    /// `UserDefaults` writes execute outside the unfair lock on a dedicated serial queue.
+    /// Saves the persistent volume scalar (0.0...1.0, including muted 0.0) for a given bundle identifier
+    /// in memory and UserDefaults. `UserDefaults` writes execute outside the unfair lock on a dedicated serial queue.
     func setPersistentVolume(for bundleID: String, volume: Double) {
+        let clamped = max(0.0, min(1.0, volume))
         persistenceQueue.sync {
             let snapshot: [String: Double] = lock.withLock { state in
-                state.persistentVolumes[bundleID] = volume
+                state.persistentVolumes[bundleID] = clamped
                 return state.persistentVolumes
             }
             userDefaults.set(snapshot, forKey: Self.userDefaultsKey)
+        }
+    }
+
+    /// Retrieves the saved persistent non-zero pre-mute volume for a given bundle identifier,
+    /// allowing apps relaunched while muted (0.0) to restore their prior volume on unmute.
+    func getPersistentPreMuteVolume(for bundleID: String) -> Double? {
+        lock.withLock { $0.persistentPreMuteVolumes[bundleID] }
+    }
+
+    /// Saves the persistent non-zero pre-mute volume scalar for a given bundle identifier.
+    /// Ignores muted/zero values so muting never overwrites the restoration target.
+    func setPersistentPreMuteVolume(for bundleID: String, volume: Double) {
+        let clamped = max(0.0, min(1.0, volume))
+        guard clamped > 0.001 else { return }
+        persistenceQueue.sync {
+            let snapshot: [String: Double] = lock.withLock { state in
+                state.persistentPreMuteVolumes[bundleID] = clamped
+                return state.persistentPreMuteVolumes
+            }
+            userDefaults.set(snapshot, forKey: Self.preMuteUserDefaultsKey)
         }
     }
 }

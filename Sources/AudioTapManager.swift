@@ -44,6 +44,94 @@ func readDeviceStreams(_ deviceID: AudioObjectID, scope: AudioObjectPropertyScop
     return Array(streamIDs.prefix(actualCount))
 }
 
+/// Reads the number of `AudioBuffer` slots exposed by a CoreAudio device on the specified scope
+/// via `kAudioDevicePropertyStreamConfiguration` (matching `inInputData` / `outOutputData` layout).
+func readStreamConfigurationBufferCount(_ deviceID: AudioObjectID, scope: AudioObjectPropertyScope) -> Int {
+    var address = halAddress(kAudioDevicePropertyStreamConfiguration, scope: scope)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr,
+          Int(size) >= MemoryLayout<UInt32>.size else {
+        return 0
+    }
+    let rawBuf = UnsafeMutableRawPointer.allocate(
+        byteCount: Int(size),
+        alignment: MemoryLayout<AudioBufferList>.alignment
+    )
+    defer { rawBuf.deallocate() }
+    guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, rawBuf) == noErr else {
+        return 0
+    }
+    return Int(rawBuf.assumingMemoryBound(to: AudioBufferList.self).pointee.mNumberBuffers)
+}
+
+/// Reads the native `AudioStreamBasicDescription` exposed by a process tap (`kAudioTapPropertyFormat`).
+@available(macOS 14.2, *)
+func readTapFormat(_ tapID: AudioObjectID) -> AudioStreamBasicDescription? {
+    var address = halAddress(kAudioTapPropertyFormat)
+    var asbd = AudioStreamBasicDescription()
+    var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+    guard AudioObjectGetPropertyData(tapID, &address, 0, nil, &size, &asbd) == noErr else {
+        return nil
+    }
+    return asbd
+}
+
+/// Disables the leading `disabledLeadingStreams` input streams (physical sub-device microphone/loopback)
+/// on an aggregate device's IOProc via `kAudioDevicePropertyIOProcStreamUsage`, enabling only the
+/// process tap input stream(s) so duplex output devices never activate hardware microphones or route
+/// live mic input into speakers.
+func configureAggregateInputStreamUsage(
+    aggID: AudioObjectID,
+    procID: AudioDeviceIOProcID,
+    disabledLeadingStreams: Int
+) -> OSStatus {
+    guard disabledLeadingStreams > 0 else { return noErr }
+    let aggInputStreams = readDeviceStreams(aggID, scope: kAudioDevicePropertyScopeInput)
+    guard aggInputStreams.count > disabledLeadingStreams else {
+        return OSStatus(kAudioHardwareBadStreamError)
+    }
+
+    var usageAddr = halAddress(kAudioDevicePropertyIOProcStreamUsage, scope: kAudioDevicePropertyScopeInput)
+    let streamArrayOffset = MemoryLayout<AudioHardwareIOProcStreamUsage>.offset(of: \.mStreamIsOn)!
+    let minSize = streamArrayOffset + aggInputStreams.count * MemoryLayout<UInt32>.size
+    var propSize: UInt32 = 0
+    let sizeStatus = AudioObjectGetPropertyDataSize(aggID, &usageAddr, 0, nil, &propSize)
+    let allocSize = max(minSize, sizeStatus == noErr ? Int(propSize) : 0)
+
+    let rawBuf = UnsafeMutableRawPointer.allocate(
+        byteCount: allocSize,
+        alignment: MemoryLayout<AudioHardwareIOProcStreamUsage>.alignment
+    )
+    defer { rawBuf.deallocate() }
+    rawBuf.initializeMemory(as: UInt8.self, repeating: 0, count: allocSize)
+
+    let usagePtr = rawBuf.assumingMemoryBound(to: AudioHardwareIOProcStreamUsage.self)
+    usagePtr.pointee.mIOProc = unsafeBitCast(procID, to: UnsafeMutableRawPointer.self)
+
+    var readSize = UInt32(allocSize)
+    let totalStreams: Int
+    if AudioObjectGetPropertyData(aggID, &usageAddr, 0, nil, &readSize, rawBuf) == noErr,
+       Int(usagePtr.pointee.mNumberStreams) > disabledLeadingStreams,
+       streamArrayOffset + Int(usagePtr.pointee.mNumberStreams) * MemoryLayout<UInt32>.size <= allocSize {
+        totalStreams = Int(usagePtr.pointee.mNumberStreams)
+    } else {
+        totalStreams = aggInputStreams.count
+        usagePtr.pointee.mNumberStreams = UInt32(totalStreams)
+    }
+
+    guard totalStreams > disabledLeadingStreams else {
+        return OSStatus(kAudioHardwareBadStreamError)
+    }
+
+    let flagsPtr = rawBuf.advanced(by: streamArrayOffset).assumingMemoryBound(to: UInt32.self)
+    for idx in 0..<totalStreams {
+        flagsPtr[idx] = (idx < disabledLeadingStreams) ? 0 : 1
+    }
+
+    let writeSize = UInt32(streamArrayOffset + totalStreams * MemoryLayout<UInt32>.size)
+    return AudioObjectSetPropertyData(aggID, &usageAddr, 0, nil, writeSize, rawBuf)
+}
+
 /// Reads the PID owning a CoreAudio process object.
 func readProcessPID(_ processObject: AudioObjectID) -> pid_t? {
     var address = halAddress(kAudioProcessPropertyPID)
@@ -156,7 +244,9 @@ class AudioTapManager: NSObject, ObservableObject {
     private let tapCreationBackoffInterval: TimeInterval = 5.0
 
     /// Debounced rebuild task for sleep/wake and hardware sample-rate changes.
-    private var pendingTapRebuildTask: Task<Void, Never>?
+    nonisolated(unsafe) private var pendingTapRebuildTask: Task<Void, Never>?
+    /// Bounded retry task for taps that fail transiently during device switch, Bluetooth handshake, wake, or `coreaudiod` restart.
+    nonisolated(unsafe) private var pendingTapRetryTask: Task<Void, Never>?
 
     /// Dynamically resolved pointer to private `responsibility_get_pid_responsible_for_pid` symbol in libproc.
     /// This allows mapping sandboxed helper processes (like Chrome Helper or Safari WebContent) to their parent app.
@@ -262,8 +352,8 @@ class AudioTapManager: NSObject, ObservableObject {
 
     override init() {
         super.init()
-        setupProcessListListener()
         refreshOutputDevices()
+        setupProcessListListener()
         setupHardwareListeners()
         setupWakeObserver()
     }
@@ -321,27 +411,41 @@ class AudioTapManager: NSObject, ObservableObject {
 
     /// Maps a given PID (which might be a helper sub-process) to its main top-level GUI application PID.
     ///
-    /// Multi-process apps like Google Chrome, Discord, or Spotify play sound from helper processes.
-    /// This method traverses the responsibility tree and bundle paths so volume sliders map correctly.
+    /// Multi-process apps like Google Chrome, Discord, Spotify, or games launched from Terminal/Steam play
+    /// sound from helper processes. Resolution checks bundle-path containment and the POSIX parent chain
+    /// BEFORE LaunchServices `responsiblePID`, preventing a launcher (Terminal/IDE/Steam) from hijacking
+    /// a child GUI app's helpers.
     func getMainAppPID(for targetPID: pid_t) -> pid_t {
-        // Direct regular application match
+        guard targetPID > 0 else { return targetPID }
+        // 1. Direct regular application match
         if let app = NSRunningApplication(processIdentifier: targetPID), app.activationPolicy == .regular {
             return targetPID
         }
-        // Check LaunchServices responsible PID via SPI (filtering invalid <= 0 returns)
-        if let respPID = Self.responsiblePID(for: targetPID),
-           let app = NSRunningApplication(processIdentifier: respPID),
-           app.activationPolicy == .regular {
-            return respPID
+        let runningApps = NSWorkspace.shared.runningApplications
+        var regularAppPIDs = Set<pid_t>()
+        for app in runningApps where app.activationPolicy == .regular {
+            regularAppPIDs.insert(app.processIdentifier)
         }
-        // Fallback: match binary path against running application bundle paths
-        if let procPath = Self.getPath(for: targetPID) {
-            for app in NSWorkspace.shared.runningApplications {
-                if app.activationPolicy == .regular, let bundlePath = app.bundleURL?.path,
-                   (procPath == bundlePath || procPath.hasPrefix(bundlePath + "/")) {
-                    return app.processIdentifier
-                }
-            }
+        let bundlePathIndex = Self.buildRegularBundlePathIndex(from: runningApps)
+        let procPath = Self.getPath(for: targetPID)
+        let bundleOwner = Self.findBundleOwnerPID(for: procPath, in: bundlePathIndex)
+        let ancestorOwner = bundleOwner == nil
+            ? Self.nearestRegularAncestorPID(for: targetPID, regularAppPIDs: regularAppPIDs)
+            : nil
+        let rawRespPID = (bundleOwner == nil && ancestorOwner == nil)
+            ? Self.getResponsiblePID?(targetPID)
+            : nil
+        let respIsRegular = Self.sanitizedResponsiblePID(rawRespPID).map { regularAppPIDs.contains($0) } ?? false
+
+        if let owner = Self.resolveOwnerRegularPID(
+            processPID: targetPID,
+            processIsRegular: false,
+            bundleOwnerRegularPID: bundleOwner,
+            ancestorRegularPID: ancestorOwner,
+            rawProcessResponsiblePID: rawRespPID,
+            responsibleAppIsRegular: respIsRegular
+        ) {
+            return owner
         }
         return targetPID
     }
@@ -372,6 +476,33 @@ class AudioTapManager: NSObject, ObservableObject {
         syncMonitoredProcessObjects()
     }
 
+    /// Immediately restores taps for any outputting CoreAudio process objects whose owning app
+    /// has a saved non-unity (or muted) volume, without waiting for UI debounce timers.
+    private func restoreSavedTapsForRunningProcesses<S: Sequence>(_ processObjectIDs: S) where S.Element == AudioObjectID {
+        let now = CFAbsoluteTimeGetCurrent()
+        for procObjID in processObjectIDs where Self.isProcessRunningOutput(procObjID) {
+            guard let pid = readProcessPID(procObjID), pid > 0 else { continue }
+            let mainPID = getMainAppPID(for: pid)
+            guard activeTaps[mainPID] == nil else { continue }
+            if let lastFailure = tapCreationBackoff[mainPID],
+               (now - lastFailure) < tapCreationBackoffInterval {
+                continue
+            }
+            let savedVolume: Float?
+            if let inMemory = volumeStore.getExplicit(mainPID) {
+                savedVolume = inMemory
+            } else if let bundleID = NSRunningApplication(processIdentifier: mainPID)?.bundleIdentifier,
+                      let persisted = volumeStore.getPersistentVolume(for: bundleID) {
+                savedVolume = Float(persisted)
+            } else {
+                savedVolume = nil
+            }
+            if let vol = savedVolume, vol < 0.999 {
+                ensureTapCreated(for: mainPID, initialVolume: vol)
+            }
+        }
+    }
+
     /// Synchronizes listeners for 'piro' (running output) on all CoreAudio HAL process objects.
     private func syncMonitoredProcessObjects() {
         let currentProcessIDs = readProcessObjectList()
@@ -385,30 +516,7 @@ class AudioTapManager: NSObject, ObservableObject {
             processOutputListenerBlock = { [weak self] _, _ in
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
-                    let now = CFAbsoluteTimeGetCurrent()
-                    // Immediately re-establish taps for any resuming/relaunched process with a saved non-unity
-                    // volume before waiting for the 50ms UI debounce in AppManager.updateApps().
-                    for procObjID in self.monitoredProcessIDs where Self.isProcessRunningOutput(procObjID) {
-                        guard let pid = readProcessPID(procObjID) else { continue }
-                        let mainPID = self.getMainAppPID(for: pid)
-                        guard self.activeTaps[mainPID] == nil else { continue }
-                        if let lastFailure = self.tapCreationBackoff[mainPID],
-                           (now - lastFailure) < self.tapCreationBackoffInterval {
-                            continue
-                        }
-                        let savedVolume: Float?
-                        if let inMemory = self.volumeStore.getExplicit(mainPID) {
-                            savedVolume = inMemory
-                        } else if let bundleID = NSRunningApplication(processIdentifier: mainPID)?.bundleIdentifier,
-                                  let persisted = self.volumeStore.getPersistentVolume(for: bundleID) {
-                            savedVolume = Float(persisted)
-                        } else {
-                            savedVolume = nil
-                        }
-                        if let vol = savedVolume, vol < 0.999 {
-                            self.ensureTapCreated(for: mainPID, initialVolume: vol)
-                        }
-                    }
+                    self.restoreSavedTapsForRunningProcesses(self.monitoredProcessIDs)
                     self.onProcessAudioStateChanged?()
                 }
             }
@@ -423,10 +531,17 @@ class AudioTapManager: NSObject, ObservableObject {
         }
 
         // Add listeners to new process objects
+        var registeredNewlyAdded: [AudioObjectID] = []
         for id in newlyAdded {
             if AudioObjectAddPropertyListenerBlock(id, &piroAddr, DispatchQueue.main, block) == noErr {
                 monitoredProcessIDs.insert(id)
+                registeredNewlyAdded.append(id)
             }
+        }
+
+        // Immediately tap newly registered processes that are already outputting (e.g., after relaunch or coreaudiod restart)
+        if !registeredNewlyAdded.isEmpty {
+            restoreSavedTapsForRunningProcesses(registeredNewlyAdded)
         }
     }
 
@@ -534,15 +649,45 @@ class AudioTapManager: NSObject, ObservableObject {
         pendingTapRebuildTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(delayMs))
             guard !Task.isCancelled, let self = self else { return }
-            let previousUID = self.currentOutputDevice?.uid
+            var alreadyRecreated = false
             if refreshDevices {
-                self.refreshOutputDevices()
+                alreadyRecreated = self.refreshOutputDevices()
             }
-            // If refreshOutputDevices() already recreated taps because the UID changed, don't rebuild twice.
-            if !refreshDevices || self.currentOutputDevice?.uid == previousUID {
-                if !self.activeTaps.isEmpty {
-                    self.recreateAllTaps()
+            // If refreshOutputDevices() already recreated taps (UID or AudioDeviceID changed), don't rebuild twice.
+            if !alreadyRecreated && !self.activeTaps.isEmpty {
+                self.recreateAllTaps()
+            }
+        }
+    }
+
+    /// Schedules bounded retries when tap recreation fails transiently (e.g., during Bluetooth A2DP
+    /// handshake, USB DAC wake re-enumeration, or `coreaudiod` restart), so muted/attenuated apps
+    /// do not permanently lose volume control while the popover is closed.
+    private func scheduleTapCreationRetry(for pids: [pid_t]) {
+        guard !pids.isEmpty, !isPermissionDenied else { return }
+        pendingTapRetryTask?.cancel()
+        pendingTapRetryTask = Task { @MainActor [weak self] in
+            var remaining = pids
+            for delayMs in [500, 1500, 3000] {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled, let self = self, !self.isPermissionDenied else { return }
+
+                var stillFailed: [pid_t] = []
+                for pid in remaining {
+                    guard self.activeTaps[pid] == nil else { continue }
+                    guard self.volumeStore.get(pid) < 0.999 else { continue }
+                    let isRunning = NSRunningApplication(processIdentifier: pid) != nil
+                        || (kill(pid, 0) == 0 || errno == EPERM)
+                    guard isRunning else { continue }
+
+                    self.tapCreationBackoff.removeValue(forKey: pid)
+                    self.createTap(for: pid)
+                    if self.activeTaps[pid] == nil && !self.isPermissionDenied {
+                        stillFailed.append(pid)
+                    }
                 }
+                remaining = stillFailed
+                if remaining.isEmpty { return }
             }
         }
     }
@@ -550,6 +695,7 @@ class AudioTapManager: NSObject, ObservableObject {
     /// Re-initializes HAL listeners and rebuilds active taps after `coreaudiod` restarts.
     private func handleCoreAudioServiceRestart() {
         AppLogger.shared.log("coreaudiod restarted — re-registering HAL listeners and rebuilding taps.")
+        pendingTapRetryTask?.cancel()
         let previouslyTappedPIDs = Array(activeTaps.keys)
         // Old HAL object IDs are invalidated across a coreaudiod restart.
         for pid in previouslyTappedPIDs {
@@ -561,21 +707,30 @@ class AudioTapManager: NSObject, ObservableObject {
         sampleRateListenerBlock = nil
         tapCreationBackoff.removeAll()
 
+        refreshOutputDevices()
         setupProcessListListener()
         setupHardwareListeners()
-        refreshOutputDevices()
         halGeneration &+= 1
 
+        var failedPIDs: [pid_t] = []
         for pid in previouslyTappedPIDs {
-            if volumeStore.get(pid) < 0.999 {
+            if volumeStore.get(pid) < 0.999 && activeTaps[pid] == nil {
                 createTap(for: pid)
+                if activeTaps[pid] == nil && !isPermissionDenied {
+                    failedPIDs.append(pid)
+                }
             }
+        }
+        if !failedPIDs.isEmpty {
+            scheduleTapCreationRetry(for: failedPIDs)
         }
         onProcessAudioStateChanged?()
     }
 
     /// Refreshes available output devices and recreates taps if the active output device changed.
-    func refreshOutputDevices() {
+    /// - Returns: `true` if `recreateAllTaps()` was invoked during this refresh.
+    @discardableResult
+    func refreshOutputDevices() -> Bool {
         let devices = getAvailableOutputDevices()
         let currentUIDs = Set(devices.map { $0.uid })
         let newlyConnectedUIDs = previousKnownDeviceUIDs.isEmpty ? [] : currentUIDs.subtracting(previousKnownDeviceUIDs)
@@ -622,29 +777,54 @@ class AudioTapManager: NSObject, ObservableObject {
         if (deviceChanged || deviceIDChanged) && current != nil && !activeTaps.isEmpty {
             // Re-bind all active taps to the new physical output device (including same-UID re-enumeration)
             recreateAllTaps()
+            return true
         }
+        return false
     }
 
     /// Destroys and recreates all process taps (e.g. when switching from Speakers to Headphones).
     func recreateAllTaps() {
+        pendingTapRetryTask?.cancel()
         let currentPIDs = Array(activeTaps.keys)
         for pid in currentPIDs {
             removeTap(for: pid, keepVolume: true)
         }
+        var failedPIDs: [pid_t] = []
         for pid in currentPIDs {
             if volumeStore.get(pid) < 0.999 {
+                tapCreationBackoff.removeValue(forKey: pid)
                 createTap(for: pid)
+                if activeTaps[pid] == nil && !isPermissionDenied {
+                    failedPIDs.append(pid)
+                }
             }
+        }
+        if !failedPIDs.isEmpty {
+            scheduleTapCreationRetry(for: failedPIDs)
         }
     }
 
-    /// Checks active taps to see if underlying AudioObjectIDs have changed (e.g. app reopened a stream).
+    /// Pure predicate deciding whether an active tap must be rebuilt for an updated set of
+    /// process `AudioObjectID`s. Only returns `true` when at least one NEW object ID appeared;
+    /// shrinking sets (e.g., closing one browser tab) do not disrupt remaining active streams.
+    nonisolated static func shouldRecreateTapForObjectIDChange(
+        existingObjectIDs: [AudioObjectID],
+        currentObjectIDs: [AudioObjectID]
+    ) -> Bool {
+        guard !currentObjectIDs.isEmpty else { return false }
+        return !Set(currentObjectIDs).isSubset(of: Set(existingObjectIDs))
+    }
+
+    /// Checks active taps to see if newly spawned audio processes belong to an already-tapped app.
     private func refreshActiveTaps() {
         let currentPIDs = Array(activeTaps.keys)
         for mainPID in currentPIDs {
             guard let state = activeTaps[mainPID] else { continue }
             let currentObjectIDs = getAudioObjectIDs(for: mainPID)
-            if Set(currentObjectIDs) != Set(state.objectIDs) && !currentObjectIDs.isEmpty {
+            if Self.shouldRecreateTapForObjectIDChange(
+                existingObjectIDs: state.objectIDs,
+                currentObjectIDs: currentObjectIDs
+            ) {
                 removeTap(for: mainPID, keepVolume: true)
                 createTap(for: mainPID)
             }
@@ -702,11 +882,23 @@ class AudioTapManager: NSObject, ObservableObject {
 
     // MARK: - Stream Format Inspection & Verification
 
-    /// Reads the virtual `AudioStreamBasicDescription` for a device on the specified scope,
-    /// querying the first `AudioStreamID` when available and falling back to the device object.
-    private func readStreamFormat(deviceID: AudioObjectID, scope: AudioObjectPropertyScope) -> (streamID: AudioObjectID?, asbd: AudioStreamBasicDescription)? {
+    /// Reads the virtual `AudioStreamBasicDescription` for a specific `AudioStreamID`, or for a
+    /// device on the specified scope when `streamID` is nil.
+    private func readStreamFormat(
+        deviceID: AudioObjectID,
+        scope: AudioObjectPropertyScope,
+        streamID explicitStreamID: AudioObjectID? = nil
+    ) -> (streamID: AudioObjectID?, asbd: AudioStreamBasicDescription)? {
         var asbd = AudioStreamBasicDescription()
         var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+
+        if let streamID = explicitStreamID {
+            var streamAddr = halAddress(kAudioStreamPropertyVirtualFormat)
+            if AudioObjectGetPropertyData(streamID, &streamAddr, 0, nil, &size, &asbd) == noErr {
+                return (streamID, asbd)
+            }
+            return nil
+        }
 
         let streams = readDeviceStreams(deviceID, scope: scope)
         if let streamID = streams.first {
@@ -733,8 +925,12 @@ class AudioTapManager: NSObject, ObservableObject {
 
     /// Attempts to switch a non-Float32 stream to 32-bit Float Linear PCM while preserving its
     /// sample rate, channel count, and interleaving mode.
-    private func ensureFloat32VirtualFormat(deviceID: AudioObjectID, scope: AudioObjectPropertyScope) -> AudioStreamBasicDescription? {
-        guard let initial = readStreamFormat(deviceID: deviceID, scope: scope) else {
+    private func ensureFloat32VirtualFormat(
+        deviceID: AudioObjectID,
+        scope: AudioObjectPropertyScope,
+        streamID explicitStreamID: AudioObjectID? = nil
+    ) -> AudioStreamBasicDescription? {
+        guard let initial = readStreamFormat(deviceID: deviceID, scope: scope, streamID: explicitStreamID) else {
             return nil
         }
         if AudioStreamLayout.isFloat32LinearPCM(initial.asbd) {
@@ -765,7 +961,7 @@ class AudioTapManager: NSObject, ObservableObject {
             _ = AudioObjectSetPropertyData(deviceID, &devAddr, 0, nil, size, &targetFormat)
         }
 
-        guard let verified = readStreamFormat(deviceID: deviceID, scope: scope),
+        guard let verified = readStreamFormat(deviceID: deviceID, scope: scope, streamID: explicitStreamID),
               AudioStreamLayout.isFloat32LinearPCM(verified.asbd) else {
             return nil
         }
@@ -773,19 +969,58 @@ class AudioTapManager: NSObject, ObservableObject {
     }
 
     /// Resolves and validates both input (tap) and output (hardware) virtual stream formats on
-    /// an aggregate device. Returns `nil` if either side is not verified 32-bit Float Linear PCM.
-    private func resolveAggregateTapFormat(aggID: AudioObjectID) -> AudioTapFormat? {
-        guard let inASBD = ensureFloat32VirtualFormat(deviceID: aggID, scope: kAudioDevicePropertyScopeInput) else {
+    /// an aggregate device, skipping any leading sub-device microphone/loopback streams on duplex devices.
+    /// Returns `nil` if either side is not verified 32-bit Float Linear PCM or if buffer layout is invalid.
+    @available(macOS 14.2, *)
+    private func resolveAggregateTapFormat(
+        aggID: AudioObjectID,
+        tapID: AudioObjectID,
+        subDeviceInputStreamCount: Int,
+        subDeviceInputBufferCount: Int
+    ) -> AudioTapFormat? {
+        let aggInputStreams = readDeviceStreams(aggID, scope: kAudioDevicePropertyScopeInput)
+        let aggInputBufferCount = readStreamConfigurationBufferCount(aggID, scope: kAudioDevicePropertyScopeInput)
+
+        if subDeviceInputStreamCount > 0 || subDeviceInputBufferCount > 0 {
+            guard subDeviceInputBufferCount > 0, aggInputBufferCount > subDeviceInputBufferCount else {
+                AppLogger.shared.log("Aborting duplex tap: invalid input buffer layout (subDeviceStreams=\(subDeviceInputStreamCount), subDeviceBuffers=\(subDeviceInputBufferCount), aggBuffers=\(aggInputBufferCount)).")
+                return nil
+            }
+        }
+
+        let inASBD: AudioStreamBasicDescription
+        if aggInputStreams.count > subDeviceInputStreamCount {
+            let tapStreamID = aggInputStreams[subDeviceInputStreamCount]
+            if let streamASBD = ensureFloat32VirtualFormat(
+                deviceID: aggID,
+                scope: kAudioDevicePropertyScopeInput,
+                streamID: tapStreamID
+            ) {
+                inASBD = streamASBD
+            } else if let tapPropASBD = readTapFormat(tapID), AudioStreamLayout.isFloat32LinearPCM(tapPropASBD) {
+                inASBD = tapPropASBD
+            } else {
+                AppLogger.shared.log("Aborting tap: aggregate tap input stream (aggID \(aggID), stream \(tapStreamID)) is not 32-bit Float Linear PCM.")
+                return nil
+            }
+        } else if subDeviceInputStreamCount == 0,
+                  let fallbackASBD = ensureFloat32VirtualFormat(deviceID: aggID, scope: kAudioDevicePropertyScopeInput) {
+            inASBD = fallbackASBD
+        } else if let tapPropASBD = readTapFormat(tapID), AudioStreamLayout.isFloat32LinearPCM(tapPropASBD) {
+            inASBD = tapPropASBD
+        } else {
             AppLogger.shared.log("Aborting tap: aggregate input stream (aggID \(aggID)) is not 32-bit Float Linear PCM.")
             return nil
         }
+
         guard let outASBD = ensureFloat32VirtualFormat(deviceID: aggID, scope: kAudioDevicePropertyScopeOutput) else {
             AppLogger.shared.log("Aborting tap: aggregate output stream (aggID \(aggID)) is not 32-bit Float Linear PCM.")
             return nil
         }
         return AudioTapFormat(
             input: AudioStreamLayout(asbd: inASBD),
-            output: AudioStreamLayout(asbd: outASBD)
+            output: AudioStreamLayout(asbd: outASBD),
+            inputBufferOffset: subDeviceInputBufferCount
         )
     }
 
@@ -798,8 +1033,9 @@ class AudioTapManager: NSObject, ObservableObject {
     /// 2. `AudioHardwareCreateProcessTap`: Hooks into the CoreAudio HAL server.
     /// 3. `AudioHardwareCreateAggregateDevice`: Creates a virtual output device linking the tap input
     ///    to the physical output device with clock sync and drift compensation.
-    /// 4. Format inspection: Verifies both input and output streams are 32-bit Float Linear PCM and
-    ///    captures exact interleaving / channel layout metadata for `AudioDSP`.
+    /// 4. Format inspection: Verifies both tap input and hardware output streams are 32-bit Float Linear PCM,
+    ///    computes the sub-device input buffer offset for duplex devices, and disables sub-device input streams
+    ///    on the IOProc via `kAudioDevicePropertyIOProcStreamUsage`.
     /// 5. `AudioDeviceCreateIOProcID` (C function pointer) + `AudioDeviceStart`: Runs lock-free real-time DSP.
     private func createTap(for targetPID: pid_t) {
         guard #available(macOS 14.2, *) else {
@@ -813,10 +1049,18 @@ class AudioTapManager: NSObject, ObservableObject {
             return
         }
 
-        guard let outputDeviceUID = getDefaultOutputDeviceUID() else {
+        guard let outputDeviceID = readDefaultOutputDeviceID(),
+              let outputDeviceUID = readStringProperty(outputDeviceID, kAudioDevicePropertyDeviceUID) else {
             AppLogger.shared.log("Could not get default output device UID for PID \(mainPID)")
             return
         }
+
+        // Measure any hardware input streams on the physical output device (duplex USB headsets/interfaces,
+        // Bluetooth HFP, BlackHole) so we disable them on the IOProc and slice inInputData past them.
+        let subDeviceInputStreamCount = readDeviceStreams(outputDeviceID, scope: kAudioDevicePropertyScopeInput).count
+        let subDeviceInputBufferCount = subDeviceInputStreamCount > 0
+            ? readStreamConfigurationBufferCount(outputDeviceID, scope: kAudioDevicePropertyScopeInput)
+            : 0
 
         let objectIDs = getAudioObjectIDs(for: mainPID)
         AppLogger.shared.log("createTap for main PID \(mainPID) -> found \(objectIDs.count) AudioObjectIDs")
@@ -929,8 +1173,13 @@ class AudioTapManager: NSObject, ObservableObject {
         }
         AppLogger.shared.log("Aggregate device created successfully for PID \(mainPID) (aggID: \(aggID))")
 
-        // Inspect and verify both input and output virtual formats before starting IO
-        guard let tapFormat = resolveAggregateTapFormat(aggID: aggID) else {
+        // Inspect and verify both tap input and hardware output virtual formats before starting IO
+        guard let tapFormat = resolveAggregateTapFormat(
+            aggID: aggID,
+            tapID: tapID,
+            subDeviceInputStreamCount: subDeviceInputStreamCount,
+            subDeviceInputBufferCount: subDeviceInputBufferCount
+        ) else {
             _ = AudioHardwareDestroyAggregateDevice(aggID)
             _ = AudioHardwareDestroyProcessTap(tapID)
             tapCreationBackoff[mainPID] = CFAbsoluteTimeGetCurrent()
@@ -954,6 +1203,26 @@ class AudioTapManager: NSObject, ObservableObject {
 
         // Start aggregate device audio playback
         if status == noErr, let proc = procID {
+            // On duplex output devices, disable the physical sub-device's input stream(s) on this IOProc
+            // so CoreAudio never activates the microphone or feeds live mic audio into speakers.
+            if subDeviceInputStreamCount > 0 {
+                let usageStatus = configureAggregateInputStreamUsage(
+                    aggID: aggID,
+                    procID: proc,
+                    disabledLeadingStreams: subDeviceInputStreamCount
+                )
+                if usageStatus != noErr {
+                    AppLogger.shared.log("Failed to disable \(subDeviceInputStreamCount) sub-device input stream(s) on duplex aggregate device \(aggID) (status: \(usageStatus)); aborting tap.")
+                    withExtendedLifetime(control) {
+                        _ = AudioDeviceDestroyIOProcID(aggID, proc)
+                    }
+                    _ = AudioHardwareDestroyAggregateDevice(aggID)
+                    _ = AudioHardwareDestroyProcessTap(tapID)
+                    tapCreationBackoff[mainPID] = CFAbsoluteTimeGetCurrent()
+                    return
+                }
+            }
+
             let tapState = TapState(
                 tapID: tapID,
                 aggregateID: aggID,
@@ -979,7 +1248,7 @@ class AudioTapManager: NSObject, ObservableObject {
                 _ = AudioHardwareDestroyProcessTap(tapID)
                 tapCreationBackoff[mainPID] = CFAbsoluteTimeGetCurrent()
             } else {
-                AppLogger.shared.log("Successfully created and started process tap for main PID \(mainPID) (in: nonInterleaved=\(tapFormat.input.isNonInterleaved) ch=\(tapFormat.input.channelsPerFrame), out: nonInterleaved=\(tapFormat.output.isNonInterleaved) ch=\(tapFormat.output.channelsPerFrame))")
+                AppLogger.shared.log("Successfully created and started process tap for main PID \(mainPID) (in: nonInterleaved=\(tapFormat.input.isNonInterleaved) ch=\(tapFormat.input.channelsPerFrame) offset=\(tapFormat.inputBufferOffset), out: nonInterleaved=\(tapFormat.output.isNonInterleaved) ch=\(tapFormat.output.channelsPerFrame))")
             }
         } else {
             AppLogger.shared.log("AudioDeviceCreateIOProcID failed for PID \(mainPID) with status: \(status)")
@@ -991,17 +1260,31 @@ class AudioTapManager: NSObject, ObservableObject {
 
     // MARK: - Tap Teardown
 
+    /// Pure guard preventing a terminating helper process from tearing down a still-running parent's tap/volume.
+    nonisolated static func shouldBlockHelperTerminationRemoval(
+        targetPID: pid_t,
+        mainPID: pid_t,
+        keepVolume: Bool,
+        isMainAppRunning: Bool
+    ) -> Bool {
+        !keepVolume && mainPID != targetPID && isMainAppRunning
+    }
+
     /// Stops audio, destroys IO procs, and removes the aggregate device and tap for a given PID.
     /// - Parameter keepVolume: If `true`, retains the PID's volume in `VolumeStore` (used during idle teardown or device switches).
     func removeTap(for targetPID: pid_t, keepVolume: Bool = false) {
         let mainPID = activeTaps[targetPID] != nil ? targetPID : getMainAppPID(for: targetPID)
-        // Never allow a transient helper process teardown to destroy a still-running parent's tap or volume.
-        if !keepVolume && mainPID != targetPID {
-            let isParentRunning = NSRunningApplication(processIdentifier: mainPID) != nil
+        let isParentRunning = (mainPID != targetPID) && (
+            NSRunningApplication(processIdentifier: mainPID) != nil
                 || (kill(mainPID, 0) == 0 || errno == EPERM)
-            if isParentRunning {
-                return
-            }
+        )
+        if Self.shouldBlockHelperTerminationRemoval(
+            targetPID: targetPID,
+            mainPID: mainPID,
+            keepVolume: keepVolume,
+            isMainAppRunning: isParentRunning
+        ) {
+            return
         }
         guard let state = activeTaps.removeValue(forKey: mainPID) else {
             if !keepVolume {
@@ -1028,12 +1311,16 @@ class AudioTapManager: NSObject, ObservableObject {
 
     /// Tears down all active taps upon quit or output device reconfiguration.
     func removeAllTaps() {
+        pendingTapRebuildTask?.cancel()
+        pendingTapRetryTask?.cancel()
         for pid in Array(activeTaps.keys) {
             removeTap(for: pid)
         }
     }
 
     deinit {
+        pendingTapRebuildTask?.cancel()
+        pendingTapRetryTask?.cancel()
         cleanupTimer?.invalidate()
         if let observer = wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
@@ -1303,12 +1590,97 @@ class AudioTapManager: NSObject, ObservableObject {
         }
     }
 
-    /// Retrieves the string UID of the active default output device.
-    private func getDefaultOutputDeviceUID() -> String? {
-        readDefaultOutputDeviceID().flatMap { readStringProperty($0, kAudioDevicePropertyDeviceUID) }
+    // MARK: - Process Tree & Ownership Helpers
+
+    /// Resolves the POSIX parent process ID (`ppid`) using `proc_pidinfo(PROC_PIDTBSDINFO)`.
+    private nonisolated static func parentPID(for pid: pid_t) -> pid_t? {
+        guard pid > 1 else { return nil }
+        var info = proc_bsdinfo()
+        let expectedSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let actualSize = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, expectedSize)
+        guard actualSize == expectedSize, info.pbi_ppid > 0 else { return nil }
+        return pid_t(info.pbi_ppid)
     }
 
-    // MARK: - Process Tree Helpers
+    /// Walks the POSIX parent-process chain up to `maxDepth` hops and returns the nearest
+    /// ancestor present in `regularAppPIDs` (stopping before PID 1 or cycles).
+    private nonisolated static func nearestRegularAncestorPID(
+        for pid: pid_t,
+        regularAppPIDs: Set<pid_t>,
+        maxDepth: Int = 8
+    ) -> pid_t? {
+        var current = pid
+        var visited: Set<pid_t> = [pid]
+        for _ in 0..<maxDepth {
+            guard let ppid = parentPID(for: current), ppid > 1, visited.insert(ppid).inserted else {
+                return nil
+            }
+            if regularAppPIDs.contains(ppid) {
+                return ppid
+            }
+            current = ppid
+        }
+        return nil
+    }
+
+    /// Builds a longest-prefix-sorted index of `.regular` GUI application bundle paths so nested
+    /// helper `.app` bundles never shadow their parent application.
+    private nonisolated static func buildRegularBundlePathIndex(
+        from runningApps: [NSRunningApplication]
+    ) -> [(path: String, pid: pid_t)] {
+        var index: [(path: String, pid: pid_t)] = []
+        for app in runningApps where app.activationPolicy == .regular {
+            if let bundlePath = app.bundleURL?.standardized.path.lowercased(), !bundlePath.isEmpty {
+                index.append((path: bundlePath, pid: app.processIdentifier))
+            }
+        }
+        index.sort { $0.path.count > $1.path.count }
+        return index
+    }
+
+    /// Returns the PID of the `.regular` GUI app whose bundle contains `procPath`, if any.
+    private nonisolated static func findBundleOwnerPID(
+        for procPath: String?,
+        in bundlePathIndex: [(path: String, pid: pid_t)]
+    ) -> pid_t? {
+        guard let rawPath = procPath, !rawPath.isEmpty else { return nil }
+        let normalizedPath = URL(fileURLWithPath: rawPath).standardized.path.lowercased()
+        for entry in bundlePathIndex {
+            if normalizedPath == entry.path || normalizedPath.hasPrefix(entry.path + "/") {
+                return entry.pid
+            }
+        }
+        return nil
+    }
+
+    /// Resolves the single canonical owning `.regular` GUI application PID for a candidate process:
+    /// 1. Direct `.regular` app owns itself (never inherited by a launcher).
+    /// 2. Executable residing inside a `.regular` app bundle belongs to that app (overrides launcher `respPID`).
+    /// 3. Nearest `.regular` ancestor in the POSIX `ppid` chain (overrides launcher `respPID` for multi-process child apps).
+    /// 4. LaunchServices `responsiblePID` fallback (handles XPC/WebKit services launched by `launchd`).
+    nonisolated static func resolveOwnerRegularPID(
+        processPID: pid_t,
+        processIsRegular: Bool,
+        bundleOwnerRegularPID: pid_t?,
+        ancestorRegularPID: pid_t?,
+        rawProcessResponsiblePID: pid_t?,
+        responsibleAppIsRegular: Bool
+    ) -> pid_t? {
+        guard processPID > 0 else { return nil }
+        if processIsRegular {
+            return processPID
+        }
+        if let bundleOwner = sanitizedResponsiblePID(bundleOwnerRegularPID) {
+            return bundleOwner
+        }
+        if let ancestorOwner = sanitizedResponsiblePID(ancestorRegularPID) {
+            return ancestorOwner
+        }
+        if responsibleAppIsRegular, let respOwner = sanitizedResponsiblePID(rawProcessResponsiblePID) {
+            return respOwner
+        }
+        return nil
+    }
 
     /// Iteratively lists child process IDs spawned under a parent process (up to maxDepth levels),
     /// stopping traversal at any distinct regular GUI application so launchers/terminals/IDEs
@@ -1350,8 +1722,8 @@ class AudioTapManager: NSObject, ObservableObject {
     }
 
     /// Pure matching predicate deciding whether a candidate CoreAudio process belongs to a target tap,
-    /// isolating distinct regular apps (including launcher/child relationships such as Terminal -> GUI app)
-    /// and rejecting invalid responsibility PIDs (`-1`/`0`).
+    /// isolating distinct regular apps and their helpers (including multi-process GUI apps launched from
+    /// Terminal/IDE/Steam) and rejecting invalid responsibility PIDs (`-1`/`0`).
     nonisolated static func shouldMatchAudioProcess(
         processPID: pid_t,
         rawProcessResponsiblePID: pid_t?,
@@ -1363,32 +1735,40 @@ class AudioTapManager: NSObject, ObservableObject {
         targetBundleID: String?,
         processPath: String?,
         targetBundlePath: String?,
-        targetBundleName: String?
+        targetBundleName: String?,
+        bundleOwnerRegularPID: pid_t? = nil,
+        ancestorRegularPID: pid_t? = nil
     ) -> Bool {
         guard processPID > 0 else { return false }
-        let procRespPID = sanitizedResponsiblePID(rawProcessResponsiblePID)
-        let isDistinctRegularApp = processIsRegular && !pidsToMatch.contains(processPID)
-        let isOwnedByDistinctRegularApp = responsibleAppIsRegular
-            && !(procRespPID.map { pidsToMatch.contains($0) } ?? false)
-        let belongsToOtherRegularApp = isDistinctRegularApp || isOwnedByDistinctRegularApp
-
         if pidsToMatch.contains(processPID) {
             return true
         }
-        if !isDistinctRegularApp, let respPID = procRespPID, pidsToMatch.contains(respPID) {
+
+        if let ownerRegularPID = resolveOwnerRegularPID(
+            processPID: processPID,
+            processIsRegular: processIsRegular,
+            bundleOwnerRegularPID: bundleOwnerRegularPID,
+            ancestorRegularPID: ancestorRegularPID,
+            rawProcessResponsiblePID: rawProcessResponsiblePID,
+            responsibleAppIsRegular: responsibleAppIsRegular
+        ) {
+            return pidsToMatch.contains(ownerRegularPID)
+        }
+
+        // Unowned non-regular process: allow direct non-regular responsible PID, child tree,
+        // bundle-ID prefix, and bundle-path fallbacks.
+        if let respPID = sanitizedResponsiblePID(rawProcessResponsiblePID), pidsToMatch.contains(respPID) {
             return true
         }
-        if !belongsToOtherRegularApp && childPIDs.contains(processPID) {
+        if childPIDs.contains(processPID) {
             return true
         }
-        if !belongsToOtherRegularApp,
-           let procBundleID = processBundleID?.lowercased(),
+        if let procBundleID = processBundleID?.lowercased(),
            let targetBundleID = targetBundleID?.lowercased(),
-           (procBundleID == targetBundleID
-            || (!processIsRegular && procBundleID.hasPrefix(targetBundleID + "."))) {
+           (procBundleID == targetBundleID || procBundleID.hasPrefix(targetBundleID + ".")) {
             return true
         }
-        if !belongsToOtherRegularApp, let procPath = processPath?.lowercased() {
+        if let procPath = processPath?.lowercased() {
             if let targetBundlePath = targetBundlePath?.lowercased(), !targetBundlePath.isEmpty,
                procPath.hasPrefix(targetBundlePath + "/") || procPath == targetBundlePath {
                 return true
@@ -1403,30 +1783,29 @@ class AudioTapManager: NSObject, ObservableObject {
 
     /// Finds all CoreAudio AudioObjectIDs associated with a target process.
     ///
-    /// Matches against:
-    /// 1. Direct target/main PID and non-regular helpers whose validated responsible PID (`> 0`) matches
-    /// 2. Non-regular child process tree (stopping at distinct regular GUI apps)
-    /// 3. Exact bundle ID, or forward dotted bundle-ID prefix ONLY for non-regular helper processes
-    ///    (prevents hijacking sibling regular apps such as Chrome vs Chrome Canary or launcher/child apps)
-    /// 4. Executable bundle directory containment (excluding distinct regular apps and their helpers)
+    /// Uses canonical regular-app ownership (direct regular PID > bundle-path containment >
+    /// POSIX parent chain > LaunchServices `responsiblePID`) so multi-process GUI apps launched from
+    /// Terminal/IDE/Steam capture their own helpers without cross-matching their launcher or siblings.
     private func getAudioObjectIDs(for targetPID: pid_t) -> [AudioObjectID] {
         let processIDs = readProcessObjectList()
         guard !processIDs.isEmpty else { return [] }
 
         let mainPID = getMainAppPID(for: targetPID)
 
-        // Pre-index running apps by PID before building match sets & BFS traversal
+        // Pre-index running apps by PID and regular bundle paths before matching
+        let runningApps = NSWorkspace.shared.runningApplications
         var runningAppIndex: [pid_t: NSRunningApplication] = [:]
         var regularAppPIDs = Set<pid_t>()
-        for app in NSWorkspace.shared.runningApplications {
+        for app in runningApps {
             runningAppIndex[app.processIdentifier] = app
             if app.activationPolicy == .regular {
                 regularAppPIDs.insert(app.processIdentifier)
             }
         }
+        let bundlePathIndex = Self.buildRegularBundlePathIndex(from: runningApps)
 
         // Key match set strictly to `mainPID` (plus `targetPID` if non-regular). Never pull in an
-        // unrelated `.regular` launcher (e.g., Terminal/IDE) via `responsiblePID(for: mainPID)`.
+        // unrelated `.regular` launcher (e.g., Terminal/IDE/Steam) via `responsiblePID(for: mainPID)`.
         var pidsToMatch = Set<pid_t>()
         if mainPID > 0 {
             pidsToMatch.insert(mainPID)
@@ -1447,46 +1826,46 @@ class AudioTapManager: NSObject, ObservableObject {
 
         var matchingIDs: [AudioObjectID] = []
         for processID in processIDs {
-            if let processPID = readProcessPID(processID), processPID > 0 {
-                let rawRespPID = Self.getResponsiblePID?(processPID)
-                let procRespPID = Self.sanitizedResponsiblePID(rawRespPID)
-                let processApp = runningAppIndex[processPID]
-                let respApp = procRespPID.flatMap { runningAppIndex[$0] }
-                let processIsRegular = processApp?.activationPolicy == .regular
-                let responsibleAppIsRegular = respApp?.activationPolicy == .regular
+            guard let processPID = readProcessPID(processID), processPID > 0 else { continue }
+            if pidsToMatch.contains(processPID) {
+                matchingIDs.append(processID)
+                continue
+            }
 
-                // Only query proc_pidpath when needed for path fallback
-                let matchedWithoutPath = Self.shouldMatchAudioProcess(
-                    processPID: processPID,
-                    rawProcessResponsiblePID: rawRespPID,
-                    processIsRegular: processIsRegular,
-                    responsibleAppIsRegular: responsibleAppIsRegular,
-                    pidsToMatch: pidsToMatch,
-                    childPIDs: childPIDs,
-                    processBundleID: processApp?.bundleIdentifier,
-                    targetBundleID: targetBundleID,
-                    processPath: nil,
-                    targetBundlePath: targetBundlePath,
-                    targetBundleName: targetBundleName
-                )
+            let processApp = runningAppIndex[processPID]
+            let processIsRegular = processApp?.activationPolicy == .regular
+            // Distinct regular GUI apps never cross-match another tap (skip path/parent syscalls)
+            if processIsRegular {
+                continue
+            }
 
-                let matched = matchedWithoutPath || Self.shouldMatchAudioProcess(
-                    processPID: processPID,
-                    rawProcessResponsiblePID: rawRespPID,
-                    processIsRegular: processIsRegular,
-                    responsibleAppIsRegular: responsibleAppIsRegular,
-                    pidsToMatch: pidsToMatch,
-                    childPIDs: childPIDs,
-                    processBundleID: processApp?.bundleIdentifier,
-                    targetBundleID: targetBundleID,
-                    processPath: Self.getPath(for: processPID),
-                    targetBundlePath: targetBundlePath,
-                    targetBundleName: targetBundleName
-                )
+            let procPath = Self.getPath(for: processPID)
+            let bundleOwner = Self.findBundleOwnerPID(for: procPath, in: bundlePathIndex)
+            let ancestorOwner = bundleOwner == nil
+                ? Self.nearestRegularAncestorPID(for: processPID, regularAppPIDs: regularAppPIDs)
+                : nil
+            let rawRespPID = (bundleOwner == nil && ancestorOwner == nil)
+                ? Self.getResponsiblePID?(processPID)
+                : nil
+            let procRespPID = Self.sanitizedResponsiblePID(rawRespPID)
+            let responsibleAppIsRegular = procRespPID.map { regularAppPIDs.contains($0) } ?? false
 
-                if matched {
-                    matchingIDs.append(processID)
-                }
+            if Self.shouldMatchAudioProcess(
+                processPID: processPID,
+                rawProcessResponsiblePID: rawRespPID,
+                processIsRegular: false,
+                responsibleAppIsRegular: responsibleAppIsRegular,
+                pidsToMatch: pidsToMatch,
+                childPIDs: childPIDs,
+                processBundleID: processApp?.bundleIdentifier,
+                targetBundleID: targetBundleID,
+                processPath: procPath,
+                targetBundlePath: targetBundlePath,
+                targetBundleName: targetBundleName,
+                bundleOwnerRegularPID: bundleOwner,
+                ancestorRegularPID: ancestorOwner
+            ) {
+                matchingIDs.append(processID)
             }
         }
         return matchingIDs
@@ -1518,6 +1897,10 @@ class AudioTapManager: NSObject, ObservableObject {
 
     /// Discovers all process IDs that are currently playing (or very recently played) sound.
     ///
+    /// Resolves each audio process to its canonical owning `.regular` GUI application (direct regular
+    /// PID > bundle-path containment > POSIX parent chain > LaunchServices `responsiblePID`) so activity
+    /// from an app launched via Terminal/IDE/Steam never falsely activates the launcher or silent siblings.
+    ///
     /// - Returns: Set of active process IDs (including mapped main application PIDs).
     nonisolated static func getAudioActivePIDs() -> Set<pid_t> {
         activityTracker.prune(olderThan: activityRetention)
@@ -1526,51 +1909,57 @@ class AudioTapManager: NSObject, ObservableObject {
 
         var activePIDs = Set<pid_t>()
         let runningApps = NSWorkspace.shared.runningApplications
-
-        // Pre-index ONLY regular GUI applications by bundle path so nested helper `.app` bundles
-        // (e.g., Chrome Helper inside Chrome.app) never shadow their parent app on longest-prefix matching.
-        var bundlePathIndex: [(path: String, app: NSRunningApplication)] = []
+        var regularAppPIDs = Set<pid_t>()
         for app in runningApps where app.activationPolicy == .regular {
-            if let bundlePath = app.bundleURL?.path {
-                bundlePathIndex.append((path: bundlePath, app: app))
-            }
+            regularAppPIDs.insert(app.processIdentifier)
         }
-        bundlePathIndex.sort { $0.path.count > $1.path.count }
+        let bundlePathIndex = buildRegularBundlePathIndex(from: runningApps)
 
         for processID in processIDs {
-            if let processPID = readProcessPID(processID), processPID > 0 {
-                let respPID = Self.responsiblePID(for: processPID)
+            guard let processPID = readProcessPID(processID), processPID > 0 else { continue }
+            let isRegular = regularAppPIDs.contains(processPID)
 
-                let isHardwarePlaying = isProcessRunningOutput(processID)
-                if isHardwarePlaying {
-                    activityTracker.recordActivity(for: processPID)
-                    if let respPID = respPID {
-                        activityTracker.recordActivity(for: respPID)
-                    }
+            let ownerPID: pid_t?
+            if isRegular {
+                ownerPID = processPID
+            } else {
+                let procPath = getPath(for: processPID)
+                let bundleOwner = findBundleOwnerPID(for: procPath, in: bundlePathIndex)
+                let ancestorOwner = bundleOwner == nil
+                    ? nearestRegularAncestorPID(for: processPID, regularAppPIDs: regularAppPIDs)
+                    : nil
+                let rawRespPID = (bundleOwner == nil && ancestorOwner == nil)
+                    ? Self.getResponsiblePID?(processPID)
+                    : nil
+                let respPID = sanitizedResponsiblePID(rawRespPID)
+                let respIsRegular = respPID.map { regularAppPIDs.contains($0) } ?? false
+                ownerPID = resolveOwnerRegularPID(
+                    processPID: processPID,
+                    processIsRegular: false,
+                    bundleOwnerRegularPID: bundleOwner,
+                    ancestorRegularPID: ancestorOwner,
+                    rawProcessResponsiblePID: rawRespPID,
+                    responsibleAppIsRegular: respIsRegular
+                ) ?? respPID
+            }
+
+            let isHardwarePlaying = isProcessRunningOutput(processID)
+            if isHardwarePlaying {
+                activityTracker.recordActivity(for: processPID)
+                if let ownerPID = ownerPID, ownerPID != processPID {
+                    activityTracker.recordActivity(for: ownerPID)
                 }
+            }
 
-                let isRespActive = respPID.map { activityTracker.isAudioActive(for: $0, window: 1.0) } ?? false
-                let isRecentlyActive = isHardwarePlaying
-                    || activityTracker.isAudioActive(for: processPID, window: 1.0)
-                    || isRespActive
+            let isOwnerActive = ownerPID.map { activityTracker.isAudioActive(for: $0, window: 1.0) } ?? false
+            let isRecentlyActive = isHardwarePlaying
+                || activityTracker.isAudioActive(for: processPID, window: 1.0)
+                || isOwnerActive
 
-                if isRecentlyActive {
-                    if let respPID = respPID {
-                        activePIDs.insert(respPID)
-                    }
-                    activePIDs.insert(processPID)
-
-                    if let procPath = getPath(for: processPID) {
-                        for entry in bundlePathIndex {
-                            if procPath == entry.path || procPath.hasPrefix(entry.path + "/") {
-                                if isHardwarePlaying {
-                                    activityTracker.recordActivity(for: entry.app.processIdentifier)
-                                }
-                                activePIDs.insert(entry.app.processIdentifier)
-                                break
-                            }
-                        }
-                    }
+            if isRecentlyActive {
+                activePIDs.insert(processPID)
+                if let ownerPID = ownerPID {
+                    activePIDs.insert(ownerPID)
                 }
             }
         }

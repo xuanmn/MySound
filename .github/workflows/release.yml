@@ -44,9 +44,14 @@ jobs:
           else
             TAG="$EXPECTED_TAG"
           fi
-          if [ "$EVENT_NAME" = "push" ] && git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
-            echo "Tag ${TAG} already exists; skipping automatic release to avoid overwriting existing release assets."
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          if git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
+            if [ "$EVENT_NAME" = "push" ]; then
+              echo "Tag ${TAG} already exists; skipping automatic release to avoid overwriting existing release assets."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::Tag ${TAG} already exists. Bump version.json to a new version before releasing so existing release assets are never overwritten."
+              exit 1
+            fi
           else
             echo "should_release=true" >> "$GITHUB_OUTPUT"
           fi
@@ -84,6 +89,19 @@ jobs:
           codesign --verify --deep --strict build/MySound.app
           ENT_XML=$(codesign -d --entitlements - --xml build/MySound.app)
           grep -q "com.apple.security.system-audio-capture" <<< "$ENT_XML"
+          echo "RT-safety IOProc disassembly check:"
+          IOPROC_SYM=$(nm -gU build/MySound.app/Contents/MacOS/MySound | awk '/AudioDeviceIOProc/ && $2 == "T" {print $3}' || true)
+          if [ -z "$IOPROC_SYM" ]; then
+            IOPROC_SYM=$(nm build/MySound.app/Contents/MacOS/MySound | awk '/AudioDeviceIOProc/ && ($2 == "t" || $2 == "T") && !/FTo$/ {print $3; exit}')
+          fi
+          test -n "$IOPROC_SYM"
+          CALLS=$(otool -tvV -p "$IOPROC_SYM" build/MySound.app/Contents/MacOS/MySound | awk '/^[0-9a-f]/ && NR>2 && $2 ~ /^bl$/ {print $NF}' | sort -u)
+          echo "$CALLS"
+          BAD_CALLS=$(echo "$CALLS" | grep -v -E '^(_bzero|_memset|_mach_absolute_time|_vDSP_|___stack_chk_fail)$' || true)
+          if [ -n "$BAD_CALLS" ]; then
+            echo "::error::Non-RT-safe symbol calls detected in mySoundAudioDeviceIOProc: $BAD_CALLS"
+            exit 1
+          fi
 
       - name: Create GitHub Release and Upload Assets
         if: steps.release_info.outputs.should_release == 'true'

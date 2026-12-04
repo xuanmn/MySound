@@ -61,10 +61,14 @@ swiftc -O -whole-module-optimization -swift-version 6 -strict-concurrency=comple
 echo "Creating Info.plist..."
 
 # Read version dynamically from version.json using native macOS plutil (handles compact & multi-line JSON)
-if [ -f "version.json" ]; then
-    APP_VERSION=$(plutil -extract version raw version.json 2>/dev/null || echo "1.0.0")
-else
-    APP_VERSION="1.0.0"
+if [ ! -f "version.json" ]; then
+    echo "❌ Error: version.json not found." >&2
+    exit 1
+fi
+APP_VERSION=$(plutil -extract version raw version.json 2>/dev/null || true)
+if [ -z "$APP_VERSION" ]; then
+    echo "❌ Error: Could not extract valid 'version' from version.json." >&2
+    exit 1
 fi
 echo "Building version: ${APP_VERSION}"
 

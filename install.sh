@@ -65,6 +65,11 @@ if ! codesign --verify --deep --strict "$STAGING_APP" 2>/dev/null; then
     echo "❌ Error: Downloaded ${APP_NAME}.app failed code signature verification."
     exit 1
 fi
+STAGING_ENTITLEMENTS=$(codesign -d --entitlements - --xml "$STAGING_APP" 2>/dev/null || true)
+if ! grep -q "com.apple.security.system-audio-capture" <<< "$STAGING_ENTITLEMENTS"; then
+    echo "❌ Error: Downloaded ${APP_NAME}.app is missing required system-audio-capture entitlements."
+    exit 1
+fi
 
 hdiutil detach "$MOUNT_DIR" -quiet
 rmdir "$MOUNT_DIR" 2>/dev/null || true

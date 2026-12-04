@@ -279,21 +279,129 @@ class UpdateManager: ObservableObject {
         return false
     }
 
-    /// Runs an external tool asynchronously without blocking @MainActor.
-    private nonisolated static func runProcess(executablePath: String, arguments: [String]) async throws -> Int32 {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executablePath)
-        process.arguments = arguments
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, Error>) in
-            process.terminationHandler = { proc in
-                continuation.resume(returning: proc.terminationStatus)
-            }
-            do {
-                try process.run()
-            } catch {
-                continuation.resume(throwing: error)
+    /// Validates that an extracted bundle's `CFBundleShortVersionString` is strictly newer than the
+    /// currently running version and not older than the expected remote release version (preventing
+    /// downgrade/infinite update loops during CI release windows).
+    nonisolated static func isExtractedVersionAcceptable(
+        extractedVersion: String?,
+        currentVersion: String,
+        expectedVersion: String?
+    ) -> Bool {
+        guard let extracted = extractedVersion,
+              parseSemVer(extracted) != nil,
+              isVersionNewer(newVersion: extracted, currentVersion: currentVersion) else {
+            return false
+        }
+        if let expected = expectedVersion, parseSemVer(expected) != nil {
+            if isVersionNewer(newVersion: expected, currentVersion: extracted) {
+                return false
             }
         }
+        return true
+    }
+
+    /// Resolves the concrete ZIP download URL, preferring the immutable versioned tag URL
+    /// (`/releases/download/v<ver>/MySound.zip`) when metadata points to `/releases/latest/download/`
+    /// or a releases HTML page and a valid SemVer `expectedVersion` is known.
+    nonisolated static func resolvedDownloadURL(from downloadURL: URL, expectedVersion: String?) -> URL {
+        let cleanVer = expectedVersion?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "vV \t\n\r"))
+        let hasValidVersion = cleanVer.flatMap { parseSemVer($0) } != nil
+
+        let abs = downloadURL.absoluteString
+        if abs.contains("github.com/xuanmn/MySound/releases/latest/download/"),
+           hasValidVersion, let ver = cleanVer,
+           let pinned = URL(string: "https://github.com/xuanmn/MySound/releases/download/v\(ver)/MySound.zip") {
+            return pinned
+        }
+        if downloadURL.pathExtension.lowercased() == "zip" || abs.contains("/releases/download/") {
+            return downloadURL
+        }
+        if abs.contains("github.com/xuanmn/MySound/releases") {
+            if hasValidVersion, let ver = cleanVer,
+               let pinned = URL(string: "https://github.com/xuanmn/MySound/releases/download/v\(ver)/MySound.zip") {
+                return pinned
+            }
+            return URL(string: "https://github.com/xuanmn/MySound/releases/latest/download/MySound.zip") ?? downloadURL
+        }
+        return downloadURL
+    }
+
+    /// Parses the `TeamIdentifier=<id>` line from `codesign -dv` output, returning `nil` for ad-hoc / unset builds.
+    nonisolated static func parseTeamIdentifier(fromCodesignOutput output: String) -> String? {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("TeamIdentifier=") {
+                let value = String(line.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespaces)
+                if value.isEmpty || value.lowercased() == "not set" {
+                    return nil
+                }
+                return value
+            }
+        }
+        return nil
+    }
+
+    /// Enforces signing-identity continuity: if the currently running app is signed with a non-adhoc
+    /// Developer ID (non-empty `TeamIdentifier`), the downloaded update MUST also be non-adhoc and signed
+    /// by the exact same `TeamIdentifier`. Ad-hoc builds accept either ad-hoc or Developer ID updates.
+    nonisolated static func isSigningIdentityCompatible(
+        currentCodesignOutput: String,
+        candidateCodesignOutput: String
+    ) -> Bool {
+        let currentIsAdhoc = currentCodesignOutput.contains("Signature=adhoc")
+        guard !currentIsAdhoc, let currentTeam = parseTeamIdentifier(fromCodesignOutput: currentCodesignOutput) else {
+            return true
+        }
+        guard !candidateCodesignOutput.contains("Signature=adhoc"),
+              let candidateTeam = parseTeamIdentifier(fromCodesignOutput: candidateCodesignOutput) else {
+            return false
+        }
+        return candidateTeam == currentTeam
+    }
+
+    /// Runs an external tool asynchronously without blocking @MainActor, capturing exit status, stdout, and stderr.
+    private nonisolated static func runProcessCapture(
+        executablePath: String,
+        arguments: [String]
+    ) async throws -> (status: Int32, stdout: String, stderr: String) {
+        try await Task.detached(priority: .utility) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: executablePath)
+            process.arguments = arguments
+
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+
+            try process.run()
+
+            // Drain stderr concurrently while reading stdout so neither pipe buffer can stall the child.
+            let stderrDataBox = OSAllocatedUnfairLock(initialState: Data())
+            let stderrGroup = DispatchGroup()
+            stderrGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                stderrDataBox.withLock { $0 = data }
+                stderrGroup.leave()
+            }
+
+            let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            stderrGroup.wait()
+            process.waitUntilExit()
+
+            let stderrData = stderrDataBox.withLock { $0 }
+            let stdoutStr = String(data: stdoutData, encoding: .utf8) ?? ""
+            let stderrStr = String(data: stderrData, encoding: .utf8) ?? ""
+            return (process.terminationStatus, stdoutStr, stderrStr)
+        }.value
+    }
+
+    /// Runs an external tool asynchronously without blocking @MainActor.
+    private nonisolated static func runProcess(executablePath: String, arguments: [String]) async throws -> Int32 {
+        let result = try await runProcessCapture(executablePath: executablePath, arguments: arguments)
+        return result.status
     }
     
     // MARK: - In-App Update Pipeline
@@ -306,21 +414,10 @@ class UpdateManager: ObservableObject {
     /// 5. Executes a bounded replacement script with safe rollback and Developer-ID-preserving signing.
     func performInAppUpdate() {
         guard let downloadURL = updateURL, !isDownloading else { return }
-        
-        // Resolve direct ZIP download link if updateURL is a release page link
-        let zipURL: URL
-        if downloadURL.pathExtension.lowercased() == "zip" || downloadURL.absoluteString.contains("/releases/download/") {
-            zipURL = downloadURL
-        } else if downloadURL.absoluteString.contains("github.com/xuanmn/MySound/releases") {
-            if let ver = latestVersion {
-                let cleanVer = ver.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
-                zipURL = URL(string: "https://github.com/xuanmn/MySound/releases/download/v\(cleanVer)/MySound.zip") ?? downloadURL
-            } else {
-                zipURL = URL(string: "https://github.com/xuanmn/MySound/releases/latest/download/MySound.zip") ?? downloadURL
-            }
-        } else {
-            zipURL = downloadURL
-        }
+
+        let zipURL = Self.resolvedDownloadURL(from: downloadURL, expectedVersion: latestVersion)
+        let currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let expectedVersion = latestVersion
 
         guard Self.isTrustedUpdateURL(zipURL) else {
             showErrorAlert(error: "Refused to download update from untrusted URL.")
@@ -355,6 +452,8 @@ class UpdateManager: ObservableObject {
                 var downloadRequest = URLRequest(url: zipURL)
                 downloadRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
                 let (tempFileURL, response) = try await downloadSession.download(for: downloadRequest, delegate: taskDelegate)
+                // Track tempFileURL immediately so any early validation throw cleans it up in `catch`
+                stagedZipURL = tempFileURL
 
                 if let blockedURL = taskDelegate.blockedRedirectURL {
                     throw NSError(domain: "UpdateError", code: 5, userInfo: [NSLocalizedDescriptionKey: "Update download attempted to redirect to an untrusted host (\(blockedURL.host ?? "unknown"))."])
@@ -392,7 +491,8 @@ class UpdateManager: ObservableObject {
                     throw NSError(domain: "UpdateError", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to extract update package."])
                 }
                 
-                // Step 3: Validate the extracted .app bundle and verify its code signature
+                // Step 3: Validate the extracted .app bundle identity, version, code signature,
+                //         signing-identity continuity, and required CoreAudio capture entitlement
                 let fileManager = FileManager.default
                 let contents = try fileManager.contentsOfDirectory(atPath: tempExtractDir.path)
                 guard let appName = contents.first(where: { $0.hasSuffix(".app") }) else {
@@ -406,6 +506,15 @@ class UpdateManager: ObservableObject {
                     throw NSError(domain: "UpdateError", code: 4, userInfo: [NSLocalizedDescriptionKey: "Extracted update bundle is invalid or corrupted."])
                 }
 
+                let extractedVersion = extractedBundle.infoDictionary?["CFBundleShortVersionString"] as? String
+                guard Self.isExtractedVersionAcceptable(
+                    extractedVersion: extractedVersion,
+                    currentVersion: currentVersion,
+                    expectedVersion: expectedVersion
+                ) else {
+                    throw NSError(domain: "UpdateError", code: 8, userInfo: [NSLocalizedDescriptionKey: "Downloaded package version (\(extractedVersion ?? "unknown")) does not match expected update (\(expectedVersion ?? "newer than \(currentVersion)")). The GitHub release may still be publishing — please try again shortly."])
+                }
+
                 await MainActor.run {
                     self.updateStatus = "Verifying update signature..."
                 }
@@ -415,6 +524,30 @@ class UpdateManager: ObservableObject {
                 )
                 guard verifyStatus == 0 else {
                     throw NSError(domain: "UpdateError", code: 6, userInfo: [NSLocalizedDescriptionKey: "Downloaded update failed code signature verification."])
+                }
+
+                let entCheck = try await Self.runProcessCapture(
+                    executablePath: "/usr/bin/codesign",
+                    arguments: ["-d", "--entitlements", "-", "--xml", newAppPath]
+                )
+                guard entCheck.status == 0,
+                      entCheck.stdout.contains("com.apple.security.system-audio-capture") else {
+                    throw NSError(domain: "UpdateError", code: 9, userInfo: [NSLocalizedDescriptionKey: "Downloaded update is missing required system-audio-capture entitlements."])
+                }
+
+                let currentSignInfo = try await Self.runProcessCapture(
+                    executablePath: "/usr/bin/codesign",
+                    arguments: ["-dv", Bundle.main.bundlePath]
+                )
+                let candidateSignInfo = try await Self.runProcessCapture(
+                    executablePath: "/usr/bin/codesign",
+                    arguments: ["-dv", newAppPath]
+                )
+                guard Self.isSigningIdentityCompatible(
+                    currentCodesignOutput: currentSignInfo.stderr + currentSignInfo.stdout,
+                    candidateCodesignOutput: candidateSignInfo.stderr + candidateSignInfo.stdout
+                ) else {
+                    throw NSError(domain: "UpdateError", code: 10, userInfo: [NSLocalizedDescriptionKey: "Downloaded update was not signed by the same developer identity as the installed app."])
                 }
 
                 // Step 4: Resolve target installation path (handling mounted DMG volumes & Gatekeeper App Translocation)
@@ -521,6 +654,7 @@ class UpdateManager: ObservableObject {
     
     /// Displays a standard macOS alert notifying that an update is ready to install.
     private func showUpdateAlert(version: String) {
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Update Available"
         alert.informativeText = "A new version (\(version)) of MySound is available. Would you like to update and restart now?"
@@ -535,6 +669,7 @@ class UpdateManager: ObservableObject {
     
     /// Displays an alert when the app is already on the newest version.
     private func showNoUpdateAlert() {
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Up to Date"
         alert.informativeText = "You are running the latest version of MySound."
@@ -544,6 +679,7 @@ class UpdateManager: ObservableObject {
     
     /// Displays an error alert with descriptive message.
     private func showErrorAlert(error: String) {
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Update Failed"
         alert.informativeText = error

@@ -403,25 +403,38 @@ struct VolumeControlView: View {
         !appManager.apps.isEmpty && appManager.apps.allSatisfy { $0.volume <= 0.001 }
     }
 
-    /// Toggles all applications between muted (0%) and their previously saved volumes.
+    /// Toggles all applications between muted (0%) and their previously saved volumes,
+    /// persisting both muted state and pre-mute restoration levels across app/MySound relaunch.
     private func toggleMuteAll() {
         if isAllMuted {
-            // Unmute: Restore previous volume or persistent default
+            // Unmute: Restore previous in-memory pre-mute volume, persisted pre-mute volume, or non-zero persistent default
             for i in 0..<appManager.apps.count {
                 let pid = appManager.apps[i].pid
                 let bundleID = appManager.apps[i].bundleIdentifier
                 let restored = tapManager.volumeStore.getPreMuteVolume(pid)
-                    ?? (bundleID.flatMap { tapManager.volumeStore.getPersistentVolume(for: $0) })
+                    ?? bundleID.flatMap { tapManager.volumeStore.getPersistentPreMuteVolume(for: $0) }
+                    ?? bundleID.flatMap { tapManager.volumeStore.getPersistentVolume(for: $0) }.flatMap { $0 > 0.001 ? $0 : nil }
                     ?? 1.0
-                appManager.apps[i].volume = restored > 0.001 ? restored : 1.0
-                tapManager.setVolume(for: pid, volume: Float(appManager.apps[i].volume))
+                let target = restored > 0.001 ? restored : 1.0
+                appManager.apps[i].volume = target
+                tapManager.setVolume(for: pid, volume: Float(target))
+                if let bundleID = bundleID {
+                    tapManager.volumeStore.setPersistentVolume(for: bundleID, volume: target)
+                }
             }
         } else {
-            // Mute All: Save current volumes and set all to 0
+            // Mute All: Save current non-zero volumes (in-memory + persistent) and persist 0.0 muted state
             for i in 0..<appManager.apps.count {
                 let pid = appManager.apps[i].pid
+                let bundleID = appManager.apps[i].bundleIdentifier
                 if appManager.apps[i].volume > 0.001 {
                     tapManager.volumeStore.setPreMuteVolume(pid, appManager.apps[i].volume)
+                    if let bundleID = bundleID {
+                        tapManager.volumeStore.setPersistentPreMuteVolume(for: bundleID, volume: appManager.apps[i].volume)
+                    }
+                }
+                if let bundleID = bundleID {
+                    tapManager.volumeStore.setPersistentVolume(for: bundleID, volume: 0.0)
                 }
                 appManager.apps[i].volume = 0
                 tapManager.setVolume(for: pid, volume: 0)
@@ -872,11 +885,15 @@ struct VolumeControlView: View {
                         tapManager.setVolume(for: app.pid, volume: newVolume)
                     },
                     onVolumeCommit: { finalVolume in
+                        let vol = Double(finalVolume)
                         if finalVolume > 0.001 {
-                            tapManager.volumeStore.setPreMuteVolume(app.pid, Double(finalVolume))
+                            tapManager.volumeStore.setPreMuteVolume(app.pid, vol)
                             if let bundleID = app.bundleIdentifier {
-                                tapManager.volumeStore.setPersistentVolume(for: bundleID, volume: Double(finalVolume))
+                                tapManager.volumeStore.setPersistentPreMuteVolume(for: bundleID, volume: vol)
+                                tapManager.volumeStore.setPersistentVolume(for: bundleID, volume: vol)
                             }
+                        } else if let bundleID = app.bundleIdentifier {
+                            tapManager.volumeStore.setPersistentVolume(for: bundleID, volume: 0.0)
                         }
                     }
                 )
@@ -1213,14 +1230,17 @@ struct AppVolumeRow: View {
                 if app.volume > 0.001 {
                     previousVolume = app.volume
                     VolumeStore.shared.setPreMuteVolume(app.pid, app.volume)
+                    if let bundleID = app.bundleIdentifier {
+                        VolumeStore.shared.setPersistentPreMuteVolume(for: bundleID, volume: app.volume)
+                    }
                 }
             }
         } else if isScrubbing {
             isScrubbing = false
             if app.volume > 0.001 {
                 previousVolume = app.volume
-                onVolumeCommit(Float(app.volume))
             }
+            onVolumeCommit(Float(app.volume))
         }
     }
 
@@ -1270,10 +1290,15 @@ struct AppVolumeRow: View {
                     if app.volume > 0.001 {
                         previousVolume = app.volume
                         VolumeStore.shared.setPreMuteVolume(app.pid, app.volume)
+                        if let bundleID = app.bundleIdentifier {
+                            VolumeStore.shared.setPersistentPreMuteVolume(for: bundleID, volume: app.volume)
+                            VolumeStore.shared.setPersistentVolume(for: bundleID, volume: 0.0)
+                        }
                         app.volume = 0
                     } else {
                         let restored = VolumeStore.shared.getPreMuteVolume(app.pid)
-                            ?? (app.bundleIdentifier.flatMap { VolumeStore.shared.getPersistentVolume(for: $0) })
+                            ?? app.bundleIdentifier.flatMap { VolumeStore.shared.getPersistentPreMuteVolume(for: $0) }
+                            ?? app.bundleIdentifier.flatMap { VolumeStore.shared.getPersistentVolume(for: $0) }.flatMap { $0 > 0.001 ? $0 : nil }
                             ?? previousVolume
                         app.volume = restored > 0.001 ? restored : 0.5
                     }
@@ -1317,10 +1342,18 @@ struct AppVolumeRow: View {
                     onScrollStateChanged: handleScrubStateChange
                 )
             }
-            .onChange(of: app.volume) { _, newValue in
+            .onChange(of: app.volume) { oldValue, newValue in
                 onVolumeChange(Float(newValue))
-                if !isScrubbing && newValue > 0.001 {
-                    previousVolume = newValue
+                if !isScrubbing {
+                    if newValue > 0.001 {
+                        previousVolume = newValue
+                    } else if oldValue > 0.001 {
+                        previousVolume = oldValue
+                        VolumeStore.shared.setPreMuteVolume(app.pid, oldValue)
+                        if let bundleID = app.bundleIdentifier {
+                            VolumeStore.shared.setPersistentPreMuteVolume(for: bundleID, volume: oldValue)
+                        }
+                    }
                     onVolumeCommit(Float(newValue))
                 }
             }
@@ -1338,6 +1371,10 @@ struct AppVolumeRow: View {
                 if app.volume > 0.001 {
                     previousVolume = app.volume
                     VolumeStore.shared.setPreMuteVolume(app.pid, app.volume)
+                } else if let savedPreMute = VolumeStore.shared.getPreMuteVolume(app.pid)
+                            ?? app.bundleIdentifier.flatMap({ VolumeStore.shared.getPersistentPreMuteVolume(for: $0) }),
+                          savedPreMute > 0.001 {
+                    previousVolume = savedPreMute
                 }
             }
         }
@@ -1424,7 +1461,7 @@ struct EditableVolumeText: View {
                         .frame(width: 24)
                         .focused($isFocused)
                         .onChange(of: textInput) { _, newValue in
-                            let sanitized = String(newValue.filter { $0.isNumber }.prefix(3))
+                            let sanitized = String(newValue.filter { $0.isASCII && $0.isNumber }.prefix(3))
                             if sanitized != newValue {
                                 textInput = sanitized
                             }

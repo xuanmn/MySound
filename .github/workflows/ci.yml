@@ -77,10 +77,12 @@ jobs:
           CALLS=$(otool -tvV -p "$IOPROC_SYM" "$BIN" | awk -v sym="$IOPROC_SYM" '
             !finished && $0 == sym ":" { inside = 1; next }
             inside && /^[^ \t].*:$/ { inside = 0; finished = 1; next }
-            inside && ($2 == "bl" || ($2 == "b" && $0 ~ /symbol stub for:/)) {
+            inside && ($2 == "bl" || $2 == "blr" || $2 == "br" || ($2 == "b" && $0 ~ /symbol stub for:/)) {
               if ($0 ~ /symbol stub for:/) {
                 sub(/^.*symbol stub for: */, "")
                 print $1
+              } else if ($2 == "blr" || $2 == "br") {
+                print $2 ":" $3
               } else {
                 print $3
               }

@@ -245,8 +245,10 @@ class AudioTapManager: NSObject, ObservableObject {
 
     /// Debounced rebuild task for sleep/wake and hardware sample-rate changes.
     nonisolated(unsafe) private var pendingTapRebuildTask: Task<Void, Never>?
-    /// Bounded retry task for taps that fail transiently during device switch, Bluetooth handshake, wake, or `coreaudiod` restart.
+    /// Bounded retry task and tracked PIDs for taps that fail transiently during device switch,
+    /// Bluetooth handshake, wake, or `coreaudiod` restart (preserved across rapid back-to-back rebuilds).
     nonisolated(unsafe) private var pendingTapRetryTask: Task<Void, Never>?
+    private var pendingRetryPIDs: Set<pid_t> = []
 
     /// Dynamically resolved pointer to private `responsibility_get_pid_responsible_for_pid` symbol in libproc.
     /// This allows mapping sandboxed helper processes (like Chrome Helper or Safari WebContent) to their parent app.
@@ -631,7 +633,7 @@ class AudioTapManager: NSObject, ObservableObject {
 
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor [weak self] in
-                guard let self = self, !self.activeTaps.isEmpty else { return }
+                guard let self = self, !self.activeTaps.isEmpty || !self.pendingRetryPIDs.isEmpty else { return }
                 AppLogger.shared.log("Output device nominal sample rate changed — scheduling tap rebuild.")
                 self.scheduleTapRebuild(delayMs: 150, refreshDevices: false)
             }
@@ -654,7 +656,7 @@ class AudioTapManager: NSObject, ObservableObject {
                 alreadyRecreated = self.refreshOutputDevices()
             }
             // If refreshOutputDevices() already recreated taps (UID or AudioDeviceID changed), don't rebuild twice.
-            if !alreadyRecreated && !self.activeTaps.isEmpty {
+            if !alreadyRecreated && (!self.activeTaps.isEmpty || !self.pendingRetryPIDs.isEmpty) {
                 self.recreateAllTaps()
             }
         }
@@ -665,15 +667,16 @@ class AudioTapManager: NSObject, ObservableObject {
     /// do not permanently lose volume control while the popover is closed.
     private func scheduleTapCreationRetry(for pids: [pid_t]) {
         guard !pids.isEmpty, !isPermissionDenied else { return }
+        pendingRetryPIDs.formUnion(pids)
         pendingTapRetryTask?.cancel()
         pendingTapRetryTask = Task { @MainActor [weak self] in
-            var remaining = pids
             for delayMs in [500, 1500, 3000] {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard !Task.isCancelled, let self = self, !self.isPermissionDenied else { return }
 
-                var stillFailed: [pid_t] = []
-                for pid in remaining {
+                let candidates = Array(self.pendingRetryPIDs)
+                var stillFailed = Set<pid_t>()
+                for pid in candidates {
                     guard self.activeTaps[pid] == nil else { continue }
                     guard self.volumeStore.get(pid) < 0.999 else { continue }
                     let isRunning = NSRunningApplication(processIdentifier: pid) != nil
@@ -683,12 +686,13 @@ class AudioTapManager: NSObject, ObservableObject {
                     self.tapCreationBackoff.removeValue(forKey: pid)
                     self.createTap(for: pid)
                     if self.activeTaps[pid] == nil && !self.isPermissionDenied {
-                        stillFailed.append(pid)
+                        stillFailed.insert(pid)
                     }
                 }
-                remaining = stillFailed
-                if remaining.isEmpty { return }
+                self.pendingRetryPIDs = stillFailed
+                if stillFailed.isEmpty { return }
             }
+            self?.pendingRetryPIDs.removeAll()
         }
     }
 
@@ -696,7 +700,8 @@ class AudioTapManager: NSObject, ObservableObject {
     private func handleCoreAudioServiceRestart() {
         AppLogger.shared.log("coreaudiod restarted — re-registering HAL listeners and rebuilding taps.")
         pendingTapRetryTask?.cancel()
-        let previouslyTappedPIDs = Array(activeTaps.keys)
+        let previouslyTappedPIDs = Array(Set(activeTaps.keys).union(pendingRetryPIDs))
+        pendingRetryPIDs.removeAll()
         // Old HAL object IDs are invalidated across a coreaudiod restart.
         for pid in previouslyTappedPIDs {
             removeTap(for: pid, keepVolume: true)
@@ -774,8 +779,8 @@ class AudioTapManager: NSObject, ObservableObject {
             }
         }
 
-        if (deviceChanged || deviceIDChanged) && current != nil && !activeTaps.isEmpty {
-            // Re-bind all active taps to the new physical output device (including same-UID re-enumeration)
+        if (deviceChanged || deviceIDChanged) && current != nil && (!activeTaps.isEmpty || !pendingRetryPIDs.isEmpty) {
+            // Re-bind all active taps (and any pending transient retries) to the new physical output device
             recreateAllTaps()
             return true
         }
@@ -785,7 +790,8 @@ class AudioTapManager: NSObject, ObservableObject {
     /// Destroys and recreates all process taps (e.g. when switching from Speakers to Headphones).
     func recreateAllTaps() {
         pendingTapRetryTask?.cancel()
-        let currentPIDs = Array(activeTaps.keys)
+        let currentPIDs = Array(Set(activeTaps.keys).union(pendingRetryPIDs))
+        pendingRetryPIDs.removeAll()
         for pid in currentPIDs {
             removeTap(for: pid, keepVolume: true)
         }
@@ -1248,6 +1254,7 @@ class AudioTapManager: NSObject, ObservableObject {
                 _ = AudioHardwareDestroyProcessTap(tapID)
                 tapCreationBackoff[mainPID] = CFAbsoluteTimeGetCurrent()
             } else {
+                pendingRetryPIDs.remove(mainPID)
                 AppLogger.shared.log("Successfully created and started process tap for main PID \(mainPID) (in: nonInterleaved=\(tapFormat.input.isNonInterleaved) ch=\(tapFormat.input.channelsPerFrame) offset=\(tapFormat.inputBufferOffset), out: nonInterleaved=\(tapFormat.output.isNonInterleaved) ch=\(tapFormat.output.channelsPerFrame))")
             }
         } else {
@@ -1290,6 +1297,7 @@ class AudioTapManager: NSObject, ObservableObject {
             if !keepVolume {
                 volumeStore.remove(mainPID)
                 tapCreationBackoff.removeValue(forKey: mainPID)
+                pendingRetryPIDs.remove(mainPID)
             }
             return
         }
@@ -1306,6 +1314,7 @@ class AudioTapManager: NSObject, ObservableObject {
         if !keepVolume {
             volumeStore.remove(mainPID)
             tapCreationBackoff.removeValue(forKey: mainPID)
+            pendingRetryPIDs.remove(mainPID)
         }
     }
 
@@ -1313,6 +1322,7 @@ class AudioTapManager: NSObject, ObservableObject {
     func removeAllTaps() {
         pendingTapRebuildTask?.cancel()
         pendingTapRetryTask?.cancel()
+        pendingRetryPIDs.removeAll()
         for pid in Array(activeTaps.keys) {
             removeTap(for: pid)
         }

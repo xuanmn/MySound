@@ -550,10 +550,11 @@ class UpdateManager: ObservableObject {
                     executablePath: "/usr/bin/codesign",
                     arguments: ["-dv", newAppPath]
                 )
-                guard Self.isSigningIdentityCompatible(
-                    currentCodesignOutput: currentSignInfo.stderr + currentSignInfo.stdout,
-                    candidateCodesignOutput: candidateSignInfo.stderr + candidateSignInfo.stdout
-                ) else {
+                guard candidateSignInfo.status == 0,
+                      Self.isSigningIdentityCompatible(
+                          currentCodesignOutput: currentSignInfo.stderr + currentSignInfo.stdout,
+                          candidateCodesignOutput: candidateSignInfo.stderr + candidateSignInfo.stdout
+                      ) else {
                     throw NSError(domain: "UpdateError", code: 10, userInfo: [NSLocalizedDescriptionKey: "Downloaded update was not signed by the same developer identity as the installed app."])
                 }
 

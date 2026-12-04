@@ -1,5 +1,5 @@
 {
-  "version": "2.1.0",
-  "downloadUrl": "https://github.com/xuanmn/MySound/releases/download/v2.1.0/MySound.zip",
-  "releaseNotes": "v2.1.0 - True zero-overhead real-time C IOProc & multi-layout SIMD DSP (interleaved/non-interleaved/downmix), relaxed C atomics & OSAllocatedUnfairLock thread safety, coreaudiod/wake/sample-rate HAL recovery, independent master mute & fixed-gain device support, strict process/helper isolation, and hardened in-app updater with live download progress."
+  "version": "2.2.0",
+  "downloadUrl": "https://github.com/xuanmn/MySound/releases/download/v2.2.0/MySound.zip",
+  "releaseNotes": "v2.2.0 - Full duplex output device isolation (USB headsets, audio interfaces, Bluetooth HFP, BlackHole) via IOProc stream usage and buffer slicing, bounded transient tap-recovery retries, persistent muted state across app/MySound relaunch, canonical multi-process launcher isolation (Terminal/IDE/Steam), hardened version/entitlement/TeamIdentifier update verification, and CI ThreadSanitizer + RT-safety disassembly gates."
 }

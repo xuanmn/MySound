@@ -747,17 +747,19 @@ class UpdateManager: ObservableObject {
                 if let zipFile = stagedZipURL {
                     try? FileManager.default.removeItem(at: zipFile)
                 }
-                // Security/integrity rejections NEVER auto-open any URL; operational failures open
-                // the human-readable GitHub Releases page rather than auto-downloading a `.zip`.
-                let allowBrowserFallback = Self.shouldOpenBrowserFallback(for: error)
+                // Security/integrity rejections (including any blocked redirect even if URLSession
+                // threw URLError.cancelled before returning a response) NEVER auto-open any URL.
+                // Operational failures open the human-readable GitHub Releases page rather than a `.zip`.
+                let effectiveError: Error = taskDelegate.blockedRedirectURL.map { UpdateError.untrustedRedirect(host: $0.host) } ?? error
+                let allowBrowserFallback = Self.shouldOpenBrowserFallback(for: effectiveError)
                 await MainActor.run {
                     self.isDownloading = false
                     self.updateStatus = nil
                     if allowBrowserFallback {
-                        self.showErrorAlert(error: "Automatic update failed: \(error.localizedDescription)\n\nOpening the GitHub Releases page in your browser instead.")
+                        self.showErrorAlert(error: "Automatic update failed: \(effectiveError.localizedDescription)\n\nOpening the GitHub Releases page in your browser instead.")
                         NSWorkspace.shared.open(Self.githubReleasesPageURL)
                     } else {
-                        self.showErrorAlert(error: "Update blocked for security: \(error.localizedDescription)")
+                        self.showErrorAlert(error: "Update blocked for security: \(effectiveError.localizedDescription)")
                     }
                 }
             }

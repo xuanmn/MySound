@@ -1,5 +1,5 @@
 {
-  "version": "2.2.0",
-  "downloadUrl": "https://github.com/xuanmn/MySound/releases/download/v2.2.0/MySound.zip",
-  "releaseNotes": "v2.2.0 - Full duplex output device isolation (USB headsets, audio interfaces, Bluetooth HFP, BlackHole) via IOProc stream usage and buffer slicing, bounded transient tap-recovery retries, persistent muted state across app/MySound relaunch, canonical multi-process launcher isolation (Terminal/IDE/Steam), hardened version/entitlement/TeamIdentifier update verification, and CI ThreadSanitizer + RT-safety disassembly gates."
+  "version": "2.2.1",
+  "downloadUrl": "https://github.com/xuanmn/MySound/releases/download/v2.2.1/MySound.zip",
+  "releaseNotes": "v2.2.1 - Updater security hardening (never auto-open rejected URLs, fail-closed TeamIdentifier continuity, XML boolean entitlement verification, redirect-only CDN host scoping), bounded tap-recovery retries on helper/resume failures, multi-instance bundle disambiguation, hoisted HAL 'piro' scans, graceful SIGTERM tap cleanup, and SHA-pinned GitHub Actions."
 }

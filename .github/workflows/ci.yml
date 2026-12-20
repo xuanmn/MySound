@@ -63,13 +63,21 @@ jobs:
           test -f build/MySound.app/Contents/MacOS/MySound
           test -f build/MySound.dmg
           test -f build/MySound.zip
+          echo "version.json consistency check:"
+          VER=$(plutil -extract version raw version.json)
+          DOWNLOAD_URL=$(plutil -extract downloadUrl raw version.json)
+          if [[ "$DOWNLOAD_URL" != *"/releases/download/v${VER}/"* && "$DOWNLOAD_URL" != *"/releases/latest/download/"* ]]; then
+            echo "::error::version.json downloadUrl (${DOWNLOAD_URL}) does not match version (${VER})."
+            exit 1
+          fi
           echo "Architecture check:"
           lipo -info build/MySound.app/Contents/MacOS/MySound
           echo "Signature & entitlements check:"
           codesign --verify --deep --strict build/MySound.app
           ENT_XML=$(codesign -d --entitlements - --xml build/MySound.app)
           echo "$ENT_XML"
-          grep -q "com.apple.security.system-audio-capture" <<< "$ENT_XML"
+          AUDIO_ENT=$(plutil -extract 'com\.apple\.security\.system-audio-capture' raw - <<< "$ENT_XML")
+          test "$AUDIO_ENT" = "true"
           echo "RT-safety IOProc disassembly check:"
           BIN="build/MySound.app/Contents/MacOS/MySound"
           IOPROC_SYM=$(nm "$BIN" | awk '/AudioDeviceIOProc/ && ($2 == "t" || $2 == "T") && !/FTo$/ { if (!found) { print $3; found = 1 } }')
@@ -77,7 +85,7 @@ jobs:
           CALLS=$(otool -tvV -p "$IOPROC_SYM" "$BIN" | awk -v sym="$IOPROC_SYM" '
             !finished && $0 == sym ":" { inside = 1; next }
             inside && /^[^ \t].*:$/ { inside = 0; finished = 1; next }
-            inside && ($2 == "bl" || $2 == "blr" || $2 == "br" || ($2 == "b" && $0 ~ /symbol stub for:/)) {
+            inside && ($2 == "bl" || $2 == "blr" || $2 == "br" || ($2 == "b" && ($0 ~ /symbol stub for:/ || $3 !~ /^0x/))) {
               if ($0 ~ /symbol stub for:/) {
                 sub(/^.*symbol stub for: */, "")
                 print $1
@@ -94,6 +102,28 @@ jobs:
           if [ -n "$BAD_CALLS" ]; then
             echo "::error::Non-RT-safe symbol calls detected in mySoundAudioDeviceIOProc: $BAD_CALLS"
             exit 1
+          fi
+          FTO_SYM=$(nm "$BIN" | awk '/AudioDeviceIOProc/ && ($2 == "t" || $2 == "T") && /FTo$/ { if (!found) { print $3; found = 1 } }')
+          if [ -n "$FTO_SYM" ]; then
+            FTO_CALLS=$(otool -tvV -p "$FTO_SYM" "$BIN" | awk -v sym="$FTO_SYM" '
+              !finished && $0 == sym ":" { inside = 1; next }
+              inside && /^[^ \t].*:$/ { inside = 0; finished = 1; next }
+              inside && ($2 == "bl" || $2 == "blr" || $2 == "br" || ($2 == "b" && ($0 ~ /symbol stub for:/ || $3 !~ /^0x/))) {
+                if ($0 ~ /symbol stub for:/) {
+                  sub(/^.*symbol stub for: */, "")
+                  print $1
+                } else if ($2 == "blr" || $2 == "br") {
+                  print $2 ":" $3
+                } else {
+                  print $3
+                }
+              }
+            ' | sort -u)
+            BAD_FTO=$(echo "$FTO_CALLS" | grep -v -F -x "$IOPROC_SYM" || true)
+            if [ -n "$BAD_FTO" ]; then
+              echo "::error::Unexpected call in @convention(c) IOProc thunk ($FTO_SYM): $BAD_FTO"
+              exit 1
+            fi
           fi
 
       - name: Upload Build Artifacts (Testing)

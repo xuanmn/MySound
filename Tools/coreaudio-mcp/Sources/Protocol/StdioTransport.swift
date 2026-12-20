@@ -48,14 +48,14 @@ public final class StdioTransport: @unchecked Sendable {
     /// Writes a line to standard output followed by a newline character.
     public func writeLine(_ string: String) {
         if let data = (string + "\n").data(using: .utf8) {
-            outputHandle.write(data)
+            try? outputHandle.write(contentsOf: data)
         }
     }
 
     /// Logs diagnostic info strictly to standard error.
     public func log(_ message: String) {
         if let data = ("[coreaudio-mcp] " + message + "\n").data(using: .utf8) {
-            errorHandle.write(data)
+            try? errorHandle.write(contentsOf: data)
         }
     }
 }

@@ -10,14 +10,35 @@ import AppKit
 /// app is terminated by the system (e.g. logout, shutdown, force quit).
 @MainActor
 class MySoundAppDelegate: NSObject, NSApplicationDelegate {
+    private var sigtermSource: DispatchSourceSignal?
+
     /// Called when macOS has initialized the application instance.
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp?.appearance = NSAppearance(named: .darkAqua)
+        installSignalHandler()
+    }
+
+    /// Handles `SIGTERM` (e.g., from `killall MySound` or process managers) gracefully on `@MainActor`
+    /// so `removeAllTaps()` tears down active CoreAudio taps and aggregate devices before exit.
+    private func installSignalHandler() {
+        guard sigtermSource == nil else { return }
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler {
+            Task { @MainActor in
+                AudioTapManager.shared.removeAllTaps()
+                NSApp?.terminate(nil)
+            }
+        }
+        source.resume()
+        sigtermSource = source
     }
 
     /// Called by macOS when the application is about to terminate (user quit, system shutdown, etc.).
     /// Ensures all CoreAudio process taps and aggregate devices are destroyed cleanly.
     func applicationWillTerminate(_ notification: Notification) {
+        sigtermSource?.cancel()
+        sigtermSource = nil
         AudioTapManager.shared.removeAllTaps()
     }
 }

@@ -414,38 +414,36 @@ class AudioTapManager: NSObject, ObservableObject {
     /// Maps a given PID (which might be a helper sub-process) to its main top-level GUI application PID.
     ///
     /// Multi-process apps like Google Chrome, Discord, Spotify, or games launched from Terminal/Steam play
-    /// sound from helper processes. Resolution checks bundle-path containment and the POSIX parent chain
-    /// BEFORE LaunchServices `responsiblePID`, preventing a launcher (Terminal/IDE/Steam) from hijacking
-    /// a child GUI app's helpers.
+    /// sound from helper processes. Resolution checks bundle-path containment (disambiguating multi-instance
+    /// apps via `ppid`/`responsiblePID`) and the POSIX parent chain BEFORE LaunchServices `responsiblePID`,
+    /// preventing a launcher (Terminal/IDE/Steam) from hijacking a child GUI app's helpers.
     func getMainAppPID(for targetPID: pid_t) -> pid_t {
         guard targetPID > 0 else { return targetPID }
-        // 1. Direct regular application match
+        // Fast path: direct regular application match without scanning all running apps
         if let app = NSRunningApplication(processIdentifier: targetPID), app.activationPolicy == .regular {
             return targetPID
         }
-        let runningApps = NSWorkspace.shared.runningApplications
-        var regularAppPIDs = Set<pid_t>()
-        for app in runningApps where app.activationPolicy == .regular {
-            regularAppPIDs.insert(app.processIdentifier)
-        }
-        let bundlePathIndex = Self.buildRegularBundlePathIndex(from: runningApps)
-        let procPath = Self.getPath(for: targetPID)
-        let bundleOwner = Self.findBundleOwnerPID(for: procPath, in: bundlePathIndex)
-        let ancestorOwner = bundleOwner == nil
-            ? Self.nearestRegularAncestorPID(for: targetPID, regularAppPIDs: regularAppPIDs)
-            : nil
-        let rawRespPID = (bundleOwner == nil && ancestorOwner == nil)
-            ? Self.getResponsiblePID?(targetPID)
-            : nil
-        let respIsRegular = Self.sanitizedResponsiblePID(rawRespPID).map { regularAppPIDs.contains($0) } ?? false
+        return Self.resolveMainAppPID(for: targetPID, using: ProcessOwnershipSnapshot())
+    }
 
-        if let owner = Self.resolveOwnerRegularPID(
+    /// Resolves a PID to its canonical owning `.regular` GUI application PID using a pre-built snapshot.
+    private nonisolated static func resolveMainAppPID(
+        for targetPID: pid_t,
+        using snapshot: ProcessOwnershipSnapshot
+    ) -> pid_t {
+        guard targetPID > 0 else { return targetPID }
+        if snapshot.regularAppPIDs.contains(targetPID) {
+            return targetPID
+        }
+        let procPath = getPath(for: targetPID)
+        let ownership = resolveProcessOwnership(for: targetPID, procPath: procPath, snapshot: snapshot)
+        if let owner = resolveOwnerRegularPID(
             processPID: targetPID,
             processIsRegular: false,
-            bundleOwnerRegularPID: bundleOwner,
-            ancestorRegularPID: ancestorOwner,
-            rawProcessResponsiblePID: rawRespPID,
-            responsibleAppIsRegular: respIsRegular
+            bundleOwnerRegularPID: ownership.bundleOwner,
+            ancestorRegularPID: ownership.ancestorOwner,
+            rawProcessResponsiblePID: ownership.rawRespPID,
+            responsibleAppIsRegular: ownership.respIsRegular
         ) {
             return owner
         }
@@ -480,11 +478,26 @@ class AudioTapManager: NSObject, ObservableObject {
 
     /// Immediately restores taps for any outputting CoreAudio process objects whose owning app
     /// has a saved non-unity (or muted) volume, without waiting for UI debounce timers.
+    /// Hoists the workspace snapshot once per pass and short-circuits when all apps are at 100%.
     private func restoreSavedTapsForRunningProcesses<S: Sequence>(_ processObjectIDs: S) where S.Element == AudioObjectID {
-        let now = CFAbsoluteTimeGetCurrent()
+        guard !isPermissionDenied, volumeStore.hasNonUnityEntries else { return }
+
+        var candidatePIDs: [pid_t] = []
+        var seenRawPIDs = Set<pid_t>()
         for procObjID in processObjectIDs where Self.isProcessRunningOutput(procObjID) {
-            guard let pid = readProcessPID(procObjID), pid > 0 else { continue }
-            let mainPID = getMainAppPID(for: pid)
+            guard let pid = readProcessPID(procObjID), pid > 0, seenRawPIDs.insert(pid).inserted else { continue }
+            candidatePIDs.append(pid)
+        }
+        guard !candidatePIDs.isEmpty else { return }
+
+        let snapshot = ProcessOwnershipSnapshot()
+        let now = CFAbsoluteTimeGetCurrent()
+        var seenMainPIDs = Set<pid_t>()
+        var failedPIDs: [pid_t] = []
+
+        for pid in candidatePIDs {
+            let mainPID = Self.resolveMainAppPID(for: pid, using: snapshot)
+            guard seenMainPIDs.insert(mainPID).inserted else { continue }
             guard activeTaps[mainPID] == nil else { continue }
             if let lastFailure = tapCreationBackoff[mainPID],
                (now - lastFailure) < tapCreationBackoffInterval {
@@ -493,7 +506,7 @@ class AudioTapManager: NSObject, ObservableObject {
             let savedVolume: Float?
             if let inMemory = volumeStore.getExplicit(mainPID) {
                 savedVolume = inMemory
-            } else if let bundleID = NSRunningApplication(processIdentifier: mainPID)?.bundleIdentifier,
+            } else if let bundleID = snapshot.runningAppIndex[mainPID]?.bundleIdentifier,
                       let persisted = volumeStore.getPersistentVolume(for: bundleID) {
                 savedVolume = Float(persisted)
             } else {
@@ -501,7 +514,13 @@ class AudioTapManager: NSObject, ObservableObject {
             }
             if let vol = savedVolume, vol < 0.999 {
                 ensureTapCreated(for: mainPID, initialVolume: vol)
+                if activeTaps[mainPID] == nil && !isPermissionDenied {
+                    failedPIDs.append(mainPID)
+                }
             }
+        }
+        if !failedPIDs.isEmpty {
+            scheduleTapCreationRetry(for: failedPIDs)
         }
     }
 
@@ -672,7 +691,11 @@ class AudioTapManager: NSObject, ObservableObject {
         pendingTapRetryTask = Task { @MainActor [weak self] in
             for delayMs in [500, 1500, 3000] {
                 try? await Task.sleep(for: .milliseconds(delayMs))
-                guard !Task.isCancelled, let self = self, !self.isPermissionDenied else { return }
+                guard !Task.isCancelled, let self = self else { return }
+                if self.isPermissionDenied {
+                    self.pendingRetryPIDs.removeAll()
+                    return
+                }
 
                 let candidates = Array(self.pendingRetryPIDs)
                 var stillFailed = Set<pid_t>()
@@ -685,7 +708,11 @@ class AudioTapManager: NSObject, ObservableObject {
 
                     self.tapCreationBackoff.removeValue(forKey: pid)
                     self.createTap(for: pid)
-                    if self.activeTaps[pid] == nil && !self.isPermissionDenied {
+                    if self.isPermissionDenied {
+                        self.pendingRetryPIDs.removeAll()
+                        return
+                    }
+                    if self.activeTaps[pid] == nil {
                         stillFailed.insert(pid)
                     }
                 }
@@ -699,6 +726,7 @@ class AudioTapManager: NSObject, ObservableObject {
     /// Re-initializes HAL listeners and rebuilds active taps after `coreaudiod` restarts.
     private func handleCoreAudioServiceRestart() {
         AppLogger.shared.log("coreaudiod restarted — re-registering HAL listeners and rebuilding taps.")
+        pendingTapRebuildTask?.cancel()
         pendingTapRetryTask?.cancel()
         let previouslyTappedPIDs = Array(Set(activeTaps.keys).union(pendingRetryPIDs))
         pendingRetryPIDs.removeAll()
@@ -824,6 +852,7 @@ class AudioTapManager: NSObject, ObservableObject {
     /// Checks active taps to see if newly spawned audio processes belong to an already-tapped app.
     private func refreshActiveTaps() {
         let currentPIDs = Array(activeTaps.keys)
+        var failedPIDs: [pid_t] = []
         for mainPID in currentPIDs {
             guard let state = activeTaps[mainPID] else { continue }
             let currentObjectIDs = getAudioObjectIDs(for: mainPID)
@@ -832,8 +861,15 @@ class AudioTapManager: NSObject, ObservableObject {
                 currentObjectIDs: currentObjectIDs
             ) {
                 removeTap(for: mainPID, keepVolume: true)
+                tapCreationBackoff.removeValue(forKey: mainPID)
                 createTap(for: mainPID)
+                if activeTaps[mainPID] == nil && !isPermissionDenied {
+                    failedPIDs.append(mainPID)
+                }
             }
+        }
+        if !failedPIDs.isEmpty {
+            scheduleTapCreationRetry(for: failedPIDs)
         }
     }
 
@@ -1123,7 +1159,8 @@ class AudioTapManager: NSObject, ObservableObject {
 
         // ---------------------------------------------------------------------
         // Aggregate Device Descriptor:
-        // Combines the physical sub-device and the tap sub-tap into a single clock domain.
+        // Combines the physical sub-device (clock master) and the tap sub-tap into a single clock domain.
+        // Drift compensation is omitted on the clock-master sub-device (where it is a no-op).
         // ---------------------------------------------------------------------
         let aggUID = UUID().uuidString
         var aggregateDesc: [String: Any] = [
@@ -1135,7 +1172,7 @@ class AudioTapManager: NSObject, ObservableObject {
             kAudioAggregateDeviceIsStackedKey: kCFBooleanTrue as Any,
             kAudioAggregateDeviceTapAutoStartKey: kCFBooleanTrue as Any,
             kAudioAggregateDeviceSubDeviceListKey: [
-                [kAudioSubDeviceUIDKey: outputDeviceUID as NSString, kAudioSubDeviceDriftCompensationKey: kCFBooleanTrue as Any]
+                [kAudioSubDeviceUIDKey: outputDeviceUID as NSString]
             ] as NSArray,
             kAudioAggregateDeviceTapListKey: [
                 [kAudioSubTapUIDKey: tapDescription.uuid.uuidString as NSString]
@@ -1152,21 +1189,13 @@ class AudioTapManager: NSObject, ObservableObject {
         }
 
         if status != noErr {
-            AppLogger.shared.log("Aggregate stage 2 failed (status \(status)), retrying without DriftCompensation...")
-            aggregateDesc[kAudioAggregateDeviceSubDeviceListKey] = [
-                [kAudioSubDeviceUIDKey: outputDeviceUID as NSString]
-            ] as NSArray
-            status = AudioHardwareCreateAggregateDevice(aggregateDesc as CFDictionary, &aggID)
-        }
-
-        if status != noErr {
-            AppLogger.shared.log("Aggregate stage 3 failed (status \(status)), retrying without IsStacked...")
+            AppLogger.shared.log("Aggregate stage 2 failed (status \(status)), retrying without IsStacked...")
             aggregateDesc.removeValue(forKey: kAudioAggregateDeviceIsStackedKey)
             status = AudioHardwareCreateAggregateDevice(aggregateDesc as CFDictionary, &aggID)
         }
 
         if status != noErr {
-            AppLogger.shared.log("Aggregate stage 4 failed (status \(status)), retrying without IsPrivate...")
+            AppLogger.shared.log("Aggregate stage 3 failed (status \(status)), retrying without IsPrivate...")
             aggregateDesc.removeValue(forKey: kAudioAggregateDeviceIsPrivateKey)
             status = AudioHardwareCreateAggregateDevice(aggregateDesc as CFDictionary, &aggID)
         }
@@ -1633,34 +1662,100 @@ class AudioTapManager: NSObject, ObservableObject {
         return nil
     }
 
-    /// Builds a longest-prefix-sorted index of `.regular` GUI application bundle paths so nested
-    /// helper `.app` bundles never shadow their parent application.
-    private nonisolated static func buildRegularBundlePathIndex(
-        from runningApps: [NSRunningApplication]
-    ) -> [(path: String, pid: pid_t)] {
-        var index: [(path: String, pid: pid_t)] = []
-        for app in runningApps where app.activationPolicy == .regular {
-            if let bundlePath = app.bundleURL?.standardized.path.lowercased(), !bundlePath.isEmpty {
-                index.append((path: bundlePath, pid: app.processIdentifier))
+    /// Lightweight per-pass snapshot of running `.regular` GUI applications, grouping bundle paths
+    /// to support multi-instance `.app` disambiguation without repeated `NSWorkspace` IPC.
+    private struct ProcessOwnershipSnapshot {
+        let runningAppIndex: [pid_t: NSRunningApplication]
+        let regularAppPIDs: Set<pid_t>
+        let bundlePathIndex: [(path: String, pids: [pid_t])]
+
+        init(runningApps: [NSRunningApplication] = NSWorkspace.shared.runningApplications) {
+            var appIndex: [pid_t: NSRunningApplication] = [:]
+            var regularPIDs = Set<pid_t>()
+            var groupedPaths: [String: [pid_t]] = [:]
+            appIndex.reserveCapacity(runningApps.count)
+            for app in runningApps {
+                let pid = app.processIdentifier
+                appIndex[pid] = app
+                if app.activationPolicy == .regular {
+                    regularPIDs.insert(pid)
+                    if let bundlePath = app.bundleURL?.standardized.path.lowercased(), !bundlePath.isEmpty {
+                        groupedPaths[bundlePath, default: []].append(pid)
+                    }
+                }
             }
+            self.runningAppIndex = appIndex
+            self.regularAppPIDs = regularPIDs
+            self.bundlePathIndex = groupedPaths
+                .map { (path: $0.key, pids: $0.value) }
+                .sorted { $0.path.count > $1.path.count }
         }
-        index.sort { $0.path.count > $1.path.count }
-        return index
     }
 
-    /// Returns the PID of the `.regular` GUI app whose bundle contains `procPath`, if any.
-    private nonisolated static func findBundleOwnerPID(
+    /// Returns all `.regular` GUI app PIDs whose bundle contains `procPath` (longest-prefix match).
+    private nonisolated static func findMatchingBundlePIDs(
         for procPath: String?,
-        in bundlePathIndex: [(path: String, pid: pid_t)]
-    ) -> pid_t? {
-        guard let rawPath = procPath, !rawPath.isEmpty else { return nil }
+        in bundlePathIndex: [(path: String, pids: [pid_t])]
+    ) -> [pid_t] {
+        guard let rawPath = procPath, !rawPath.isEmpty else { return [] }
         let normalizedPath = URL(fileURLWithPath: rawPath).standardized.path.lowercased()
         for entry in bundlePathIndex {
             if normalizedPath == entry.path || normalizedPath.hasPrefix(entry.path + "/") {
-                return entry.pid
+                return entry.pids
             }
         }
-        return nil
+        return []
+    }
+
+    /// Disambiguates bundle-path ownership when multiple `.regular` instances of the same `.app`
+    /// (e.g., `open -n /Applications/VLC.app` or dual browser profiles) run concurrently:
+    /// - Single instance: returns that PID directly (preserving launcher-spawned helper isolation).
+    /// - Multiple instances: prefers `ancestorRegularPID`, then `rawProcessResponsiblePID` if in
+    ///   `matchingPIDs`, falling back to `matchingPIDs.first`.
+    nonisolated static func disambiguateBundleOwnerPID(
+        matchingPIDs: [pid_t],
+        ancestorRegularPID: pid_t?,
+        rawProcessResponsiblePID: pid_t?
+    ) -> pid_t? {
+        guard !matchingPIDs.isEmpty else { return nil }
+        if matchingPIDs.count == 1 {
+            return matchingPIDs[0]
+        }
+        if let ancestor = sanitizedResponsiblePID(ancestorRegularPID), matchingPIDs.contains(ancestor) {
+            return ancestor
+        }
+        if let resp = sanitizedResponsiblePID(rawProcessResponsiblePID), matchingPIDs.contains(resp) {
+            return resp
+        }
+        return matchingPIDs[0]
+    }
+
+    /// Resolves bundle-path, POSIX ancestor, and LaunchServices responsibility signals for a non-regular PID
+    /// against a pre-built `ProcessOwnershipSnapshot`.
+    private nonisolated static func resolveProcessOwnership(
+        for pid: pid_t,
+        procPath: String?,
+        snapshot: ProcessOwnershipSnapshot
+    ) -> (bundleOwner: pid_t?, ancestorOwner: pid_t?, rawRespPID: pid_t?, respIsRegular: Bool) {
+        let matchingBundlePIDs = findMatchingBundlePIDs(for: procPath, in: snapshot.bundlePathIndex)
+        if matchingBundlePIDs.count == 1 {
+            return (matchingBundlePIDs[0], nil, nil, false)
+        }
+        let ancestorOwner = nearestRegularAncestorPID(for: pid, regularAppPIDs: snapshot.regularAppPIDs)
+        if matchingBundlePIDs.count > 1 {
+            let needsResp = !(ancestorOwner.map { matchingBundlePIDs.contains($0) } ?? false)
+            let rawRespPID = needsResp ? getResponsiblePID?(pid) : nil
+            let respIsRegular = sanitizedResponsiblePID(rawRespPID).map { snapshot.regularAppPIDs.contains($0) } ?? false
+            let disambiguated = disambiguateBundleOwnerPID(
+                matchingPIDs: matchingBundlePIDs,
+                ancestorRegularPID: ancestorOwner,
+                rawProcessResponsiblePID: rawRespPID
+            )
+            return (disambiguated, ancestorOwner, rawRespPID, respIsRegular)
+        }
+        let rawRespPID = ancestorOwner == nil ? getResponsiblePID?(pid) : nil
+        let respIsRegular = sanitizedResponsiblePID(rawRespPID).map { snapshot.regularAppPIDs.contains($0) } ?? false
+        return (nil, ancestorOwner, rawRespPID, respIsRegular)
     }
 
     /// Resolves the single canonical owning `.regular` GUI application PID for a candidate process:
@@ -1800,19 +1895,10 @@ class AudioTapManager: NSObject, ObservableObject {
         let processIDs = readProcessObjectList()
         guard !processIDs.isEmpty else { return [] }
 
-        let mainPID = getMainAppPID(for: targetPID)
-
-        // Pre-index running apps by PID and regular bundle paths before matching
-        let runningApps = NSWorkspace.shared.runningApplications
-        var runningAppIndex: [pid_t: NSRunningApplication] = [:]
-        var regularAppPIDs = Set<pid_t>()
-        for app in runningApps {
-            runningAppIndex[app.processIdentifier] = app
-            if app.activationPolicy == .regular {
-                regularAppPIDs.insert(app.processIdentifier)
-            }
-        }
-        let bundlePathIndex = Self.buildRegularBundlePathIndex(from: runningApps)
+        let snapshot = ProcessOwnershipSnapshot()
+        let mainPID = Self.resolveMainAppPID(for: targetPID, using: snapshot)
+        let runningAppIndex = snapshot.runningAppIndex
+        let regularAppPIDs = snapshot.regularAppPIDs
 
         // Key match set strictly to `mainPID` (plus `targetPID` if non-regular). Never pull in an
         // unrelated `.regular` launcher (e.g., Terminal/IDE/Steam) via `responsiblePID(for: mainPID)`.
@@ -1850,21 +1936,13 @@ class AudioTapManager: NSObject, ObservableObject {
             }
 
             let procPath = Self.getPath(for: processPID)
-            let bundleOwner = Self.findBundleOwnerPID(for: procPath, in: bundlePathIndex)
-            let ancestorOwner = bundleOwner == nil
-                ? Self.nearestRegularAncestorPID(for: processPID, regularAppPIDs: regularAppPIDs)
-                : nil
-            let rawRespPID = (bundleOwner == nil && ancestorOwner == nil)
-                ? Self.getResponsiblePID?(processPID)
-                : nil
-            let procRespPID = Self.sanitizedResponsiblePID(rawRespPID)
-            let responsibleAppIsRegular = procRespPID.map { regularAppPIDs.contains($0) } ?? false
+            let ownership = Self.resolveProcessOwnership(for: processPID, procPath: procPath, snapshot: snapshot)
 
             if Self.shouldMatchAudioProcess(
                 processPID: processPID,
-                rawProcessResponsiblePID: rawRespPID,
+                rawProcessResponsiblePID: ownership.rawRespPID,
                 processIsRegular: false,
-                responsibleAppIsRegular: responsibleAppIsRegular,
+                responsibleAppIsRegular: ownership.respIsRegular,
                 pidsToMatch: pidsToMatch,
                 childPIDs: childPIDs,
                 processBundleID: processApp?.bundleIdentifier,
@@ -1872,8 +1950,8 @@ class AudioTapManager: NSObject, ObservableObject {
                 processPath: procPath,
                 targetBundlePath: targetBundlePath,
                 targetBundleName: targetBundleName,
-                bundleOwnerRegularPID: bundleOwner,
-                ancestorRegularPID: ancestorOwner
+                bundleOwnerRegularPID: ownership.bundleOwner,
+                ancestorRegularPID: ownership.ancestorOwner
             ) {
                 matchingIDs.append(processID)
             }
@@ -1918,38 +1996,26 @@ class AudioTapManager: NSObject, ObservableObject {
         guard !processIDs.isEmpty else { return [] }
 
         var activePIDs = Set<pid_t>()
-        let runningApps = NSWorkspace.shared.runningApplications
-        var regularAppPIDs = Set<pid_t>()
-        for app in runningApps where app.activationPolicy == .regular {
-            regularAppPIDs.insert(app.processIdentifier)
-        }
-        let bundlePathIndex = buildRegularBundlePathIndex(from: runningApps)
+        let snapshot = ProcessOwnershipSnapshot()
 
         for processID in processIDs {
             guard let processPID = readProcessPID(processID), processPID > 0 else { continue }
-            let isRegular = regularAppPIDs.contains(processPID)
+            let isRegular = snapshot.regularAppPIDs.contains(processPID)
 
             let ownerPID: pid_t?
             if isRegular {
                 ownerPID = processPID
             } else {
                 let procPath = getPath(for: processPID)
-                let bundleOwner = findBundleOwnerPID(for: procPath, in: bundlePathIndex)
-                let ancestorOwner = bundleOwner == nil
-                    ? nearestRegularAncestorPID(for: processPID, regularAppPIDs: regularAppPIDs)
-                    : nil
-                let rawRespPID = (bundleOwner == nil && ancestorOwner == nil)
-                    ? Self.getResponsiblePID?(processPID)
-                    : nil
-                let respPID = sanitizedResponsiblePID(rawRespPID)
-                let respIsRegular = respPID.map { regularAppPIDs.contains($0) } ?? false
+                let ownership = resolveProcessOwnership(for: processPID, procPath: procPath, snapshot: snapshot)
+                let respPID = sanitizedResponsiblePID(ownership.rawRespPID)
                 ownerPID = resolveOwnerRegularPID(
                     processPID: processPID,
                     processIsRegular: false,
-                    bundleOwnerRegularPID: bundleOwner,
-                    ancestorRegularPID: ancestorOwner,
-                    rawProcessResponsiblePID: rawRespPID,
-                    responsibleAppIsRegular: respIsRegular
+                    bundleOwnerRegularPID: ownership.bundleOwner,
+                    ancestorRegularPID: ownership.ancestorOwner,
+                    rawProcessResponsiblePID: ownership.rawRespPID,
+                    responsibleAppIsRegular: ownership.respIsRegular
                 ) ?? respPID
             }
 

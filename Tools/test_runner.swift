@@ -6,9 +6,11 @@ import CoreAudio
 
 func testVolumeStoreLocking() {
     print("[TEST] testVolumeStoreLocking...")
-    let store = VolumeStore()
+    let store = VolumeStore(userDefaults: UserDefaults(suiteName: "com.xuanmn.mysound.test.lock.\(UUID().uuidString)")!)
+    assert(!store.hasNonUnityEntries, "Empty store should report no non-unity entries")
     assert(store.getExplicit(1234) == nil, "Explicit volume should be nil before setting")
     store.set(1234, 0.75)
+    assert(store.hasNonUnityEntries, "Store with 0.75 volume should report non-unity entries")
     assert(abs((store.getExplicit(1234) ?? 0) - 0.75) < 0.001, "Explicit volume should match 0.75")
     assert(abs(store.get(1234) - 0.75) < 0.001, "Volume should match 0.75")
 
@@ -18,6 +20,7 @@ func testVolumeStoreLocking() {
     assert(abs((store.getPreMuteVolume(1234) ?? 0) - 0.8) < 0.001, "Pre-mute volume should remain 0.8")
 
     store.remove(1234)
+    assert(!store.hasNonUnityEntries, "Store should report no non-unity entries after removal")
     assert(store.getExplicit(1234) == nil, "Explicit volume should be nil after removal")
     assert(store.getPreMuteVolume(1234) == nil, "Pre-mute volume should be nil after removal")
     assert(abs(store.get(1234) - 1.0) < 0.001, "Default volume should be 1.0 after removal")
@@ -471,6 +474,80 @@ func testAudioDSPAllLayouts() {
     }
     assert(oobOut == [0, 0, 0, 0], "Out-of-bounds offset must silence output")
 
+    // 9. Remaining mismatched-layout downmix & mono-duplication paths:
+    //    Case 9a: NI stereo -> Interleaved mono downmix (L+R)*0.5*gain
+    var niToIMonoOut: [Float] = [9, 9, 9, 9]
+    let niToIMonoFmt = AudioTapFormat(
+        input: AudioStreamLayout(isNonInterleaved: true, channelsPerFrame: 2),
+        output: AudioStreamLayout(isNonInterleaved: false, channelsPerFrame: 1)
+    )
+    inL.withUnsafeMutableBufferPointer { lPtr in
+        inR.withUnsafeMutableBufferPointer { rPtr in
+            niToIMonoOut.withUnsafeMutableBufferPointer { oPtr in
+                let inBufs = [
+                    AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: lPtr.baseAddress),
+                    AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: rPtr.baseAddress)
+                ]
+                let outBufs = [AudioBuffer(mNumberChannels: 1, mDataByteSize: 16, mData: oPtr.baseAddress)]
+                withAudioBufferList(buffers: inBufs) { inputs in
+                    withAudioBufferList(buffers: outBufs) { outputs in
+                        let active = AudioDSP.processAudioBuffers(inputs: inputs, outputs: outputs, format: niToIMonoFmt, gain: 0.5)
+                        assert(active, "NI stereo -> I mono must report active")
+                    }
+                }
+            }
+        }
+    }
+    assert(abs(niToIMonoOut[0] - 0.35) < 0.0001 && abs(niToIMonoOut[1] - (-0.075)) < 0.0001, "NI stereo -> I mono downmix mismatch")
+
+    //    Case 9b: Interleaved stereo -> Non-interleaved mono downmix
+    var iToNIMonoOut: [Float] = [9, 9]
+    let iToNIMonoFmt = AudioTapFormat(
+        input: AudioStreamLayout(isNonInterleaved: false, channelsPerFrame: 2),
+        output: AudioStreamLayout(isNonInterleaved: true, channelsPerFrame: 1)
+    )
+    interleavedIn.withUnsafeMutableBufferPointer { inPtr in
+        iToNIMonoOut.withUnsafeMutableBufferPointer { oPtr in
+            let inBufs = [AudioBuffer(mNumberChannels: 2, mDataByteSize: 16, mData: inPtr.baseAddress)]
+            let outBufs = [AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: oPtr.baseAddress)]
+            withAudioBufferList(buffers: inBufs) { inputs in
+                withAudioBufferList(buffers: outBufs) { outputs in
+                    let active = AudioDSP.processAudioBuffers(inputs: inputs, outputs: outputs, format: iToNIMonoFmt, gain: 0.5)
+                    assert(active, "I stereo -> NI mono must report active")
+                }
+            }
+        }
+    }
+    // Frame 0: (0.8 + -0.4) * 0.25 = 0.1; Frame 1: (0.2 + 0.6) * 0.25 = 0.2
+    assert(abs(iToNIMonoOut[0] - 0.1) < 0.0001 && abs(iToNIMonoOut[1] - 0.2) < 0.0001, "I stereo -> NI mono downmix mismatch")
+
+    //    Case 9c: Interleaved mono -> Non-interleaved stereo duplication
+    var monoIn: [Float] = [0.6, -0.4]
+    var iMonoToNIL: [Float] = [9, 9]
+    var iMonoToNIR: [Float] = [9, 9]
+    let iMonoToNIFmt = AudioTapFormat(
+        input: AudioStreamLayout(isNonInterleaved: false, channelsPerFrame: 1),
+        output: AudioStreamLayout(isNonInterleaved: true, channelsPerFrame: 2)
+    )
+    monoIn.withUnsafeMutableBufferPointer { mPtr in
+        iMonoToNIL.withUnsafeMutableBufferPointer { lPtr in
+            iMonoToNIR.withUnsafeMutableBufferPointer { rPtr in
+                let inBufs = [AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: mPtr.baseAddress)]
+                let outBufs = [
+                    AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: lPtr.baseAddress),
+                    AudioBuffer(mNumberChannels: 1, mDataByteSize: 8, mData: rPtr.baseAddress)
+                ]
+                withAudioBufferList(buffers: inBufs) { inputs in
+                    withAudioBufferList(buffers: outBufs) { outputs in
+                        let active = AudioDSP.processAudioBuffers(inputs: inputs, outputs: outputs, format: iMonoToNIFmt, gain: 0.5)
+                        assert(active, "I mono -> NI stereo must report active")
+                    }
+                }
+            }
+        }
+    }
+    assert(abs(iMonoToNIL[0] - 0.3) < 0.0001 && abs(iMonoToNIR[1] - (-0.2)) < 0.0001 && iMonoToNIL == iMonoToNIR, "I mono -> NI stereo duplication mismatch")
+
     print("  ✅ Passed testAudioDSPAllLayouts")
 }
 
@@ -745,6 +822,15 @@ func testOffMainRuntimeConcurrencySafety() {
     assert(!AudioTapManager.shouldRecreateTapForObjectIDChange(existingObjectIDs: [10, 11], currentObjectIDs: []), "Empty current set must NOT rebuild tap")
     assert(AudioTapManager.shouldRecreateTapForObjectIDChange(existingObjectIDs: [10], currentObjectIDs: [10, 12]), "Newly spawned audio object ID MUST rebuild tap to capture new stream")
 
+    // Multi-instance `.app` bundle disambiguation (Important #4):
+    // Two VLC/browser instances [200, 300] sharing the exact same bundle path must route helpers
+    // to instance #2 (300) via ancestor or responsiblePID instead of collapsing onto instance #1 (200).
+    assert(AudioTapManager.disambiguateBundleOwnerPID(matchingPIDs: [200], ancestorRegularPID: nil, rawProcessResponsiblePID: 100) == 200, "Single-instance bundle match overrides inherited launcher respPID")
+    assert(AudioTapManager.disambiguateBundleOwnerPID(matchingPIDs: [200, 300], ancestorRegularPID: 300, rawProcessResponsiblePID: 100) == 300, "Multi-instance bundle must disambiguate via ancestor PID")
+    assert(AudioTapManager.disambiguateBundleOwnerPID(matchingPIDs: [200, 300], ancestorRegularPID: nil, rawProcessResponsiblePID: 300) == 300, "Multi-instance XPC helper must disambiguate via responsiblePID")
+    assert(AudioTapManager.disambiguateBundleOwnerPID(matchingPIDs: [200, 300], ancestorRegularPID: 100, rawProcessResponsiblePID: -1) == 200, "Fallback to first instance when neither ancestor nor respPID is in bundle set")
+    assert(AudioTapManager.disambiguateBundleOwnerPID(matchingPIDs: [], ancestorRegularPID: 300, rawProcessResponsiblePID: 300) == nil, "Empty bundle match set returns nil")
+
     print("  ✅ Passed testOffMainRuntimeConcurrencySafety")
 }
 
@@ -790,10 +876,12 @@ func testUpdateVersionAndURLValidation() {
     assert(!UpdateManager.isVersionNewer(newVersion: "2.0.0-beta..1", currentVersion: "2.0.0-alpha.1"), "Malformed empty prerelease segment must be rejected")
     assert(!UpdateManager.isVersionNewer(newVersion: "2.0.0-1", currentVersion: "2.0.0-+1"), "Signed +1 is non-numeric and therefore higher precedence than numeric 1")
 
-    // Trusted HTTPS update URL validation (including raw & percent-encoded traversal, userinfo, and port checks)
+    // Trusted HTTPS update URL validation (including raw & percent-encoded traversal, userinfo, port, and CDN redirect scoping)
     assert(UpdateManager.isTrustedUpdateURL(URL(string: "https://github.com/xuanmn/MySound/releases/latest/download/MySound.zip")!))
     assert(UpdateManager.isTrustedUpdateURL(URL(string: "https://github.com:443/xuanmn/MySound/releases/latest/download/MySound.zip")!))
-    assert(UpdateManager.isTrustedUpdateURL(URL(string: "https://objects.githubusercontent.com/github-production-release-asset/MySound.zip")!))
+    assert(!UpdateManager.isTrustedUpdateURL(URL(string: "https://objects.githubusercontent.com/github-production-release-asset/MySound.zip")!), "CDN redirect hosts must not be accepted as initial metadata URLs")
+    assert(UpdateManager.isTrustedUpdateURL(URL(string: "https://objects.githubusercontent.com/github-production-release-asset/MySound.zip")!, allowRedirectCDNHosts: true), "CDN redirect hosts must be accepted as HTTP redirect targets")
+    assert(UpdateManager.isTrustedUpdateURL(URL(string: "https://release-assets.githubusercontent.com/github-production-release-asset/MySound.zip")!, allowRedirectCDNHosts: true))
     assert(!UpdateManager.isTrustedUpdateURL(URL(string: "http://github.com/xuanmn/MySound/releases/latest/download/MySound.zip")!))
     assert(!UpdateManager.isTrustedUpdateURL(URL(string: "https://github.com/otheruser/MySound/releases/latest/download/MySound.zip")!))
     assert(!UpdateManager.isTrustedUpdateURL(URL(string: "https://github.com/xuanmn/MySound/../../otheruser/MySound/releases/latest/download/MySound.zip")!))
@@ -811,12 +899,30 @@ func testUpdateVersionAndURLValidation() {
     assert(!UpdateManager.isExtractedVersionAcceptable(extractedVersion: "2.1.1", currentVersion: "2.1.0", expectedVersion: "2.2.0"), "Stale bundle older than expected version must be rejected")
     assert(!UpdateManager.isExtractedVersionAcceptable(extractedVersion: nil, currentVersion: "2.1.0", expectedVersion: "2.1.1"), "Missing version must be rejected")
 
-    // Versioned download URL pinning
+    // Versioned download URL pinning (both `/releases/latest/download/` and HTML releases page fallback)
     let latestURL = URL(string: "https://github.com/xuanmn/MySound/releases/latest/download/MySound.zip")!
     let pinnedURL = UpdateManager.resolvedDownloadURL(from: latestURL, expectedVersion: "v2.1.1")
     assert(pinnedURL.absoluteString == "https://github.com/xuanmn/MySound/releases/download/v2.1.1/MySound.zip", "Latest URL must pin to versioned tag when SemVer is known")
+    let htmlReleaseURL = URL(string: "https://github.com/xuanmn/MySound/releases/tag/v2.2.0")!
+    assert(UpdateManager.resolvedDownloadURL(from: htmlReleaseURL, expectedVersion: "2.2.0").absoluteString == "https://github.com/xuanmn/MySound/releases/download/v2.2.0/MySound.zip", "HTML release page must resolve to versioned ZIP asset")
+    assert(UpdateManager.resolvedDownloadURL(from: htmlReleaseURL, expectedVersion: nil).absoluteString == "https://github.com/xuanmn/MySound/releases/latest/download/MySound.zip", "HTML release page without version must fall back to latest ZIP")
 
-    // Signing identity continuity checks (Developer ID TeamIdentifier enforcement vs ad-hoc upgrades)
+    // Strict XML plist boolean entitlement parsing (Minor #6)
+    let validEntXML = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict><key>com.apple.security.system-audio-capture</key><true/></dict></plist>
+    """
+    let falseEntXML = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict><key>com.apple.security.system-audio-capture</key><false/></dict></plist>
+    """
+    assert(UpdateManager.hasSystemAudioCaptureEntitlement(inXML: validEntXML), "Boolean <true/> entitlement must pass")
+    assert(!UpdateManager.hasSystemAudioCaptureEntitlement(inXML: falseEntXML), "Boolean <false/> entitlement must fail")
+    assert(!UpdateManager.hasSystemAudioCaptureEntitlement(inXML: "com.apple.security.system-audio-capture"), "Plain substring without XML plist must fail")
+
+    // Signing identity continuity checks (Developer ID TeamIdentifier enforcement + fail-closed on empty/error output)
     let adhocInfo = "Identifier=com.xuanmn.mysound\nSignature=adhoc\nTeamIdentifier=not set\n"
     let devTeamA = "Identifier=com.xuanmn.mysound\nAuthority=Developer ID Application: Alice (TEAMAAA111)\nTeamIdentifier=TEAMAAA111\n"
     let devTeamB = "Identifier=com.xuanmn.mysound\nAuthority=Developer ID Application: Mallory (TEAMBBB222)\nTeamIdentifier=TEAMBBB222\n"
@@ -827,6 +933,18 @@ func testUpdateVersionAndURLValidation() {
     assert(UpdateManager.isSigningIdentityCompatible(currentCodesignOutput: devTeamA, candidateCodesignOutput: devTeamA), "Same Developer ID TeamIdentifier allowed")
     assert(!UpdateManager.isSigningIdentityCompatible(currentCodesignOutput: devTeamA, candidateCodesignOutput: adhocInfo), "Developer ID -> Ad-hoc downgrade must be rejected")
     assert(!UpdateManager.isSigningIdentityCompatible(currentCodesignOutput: devTeamA, candidateCodesignOutput: devTeamB), "Mismatched Developer ID TeamIdentifier must be rejected")
+    assert(!UpdateManager.isSigningIdentityCompatible(currentCodesignOutput: "", candidateCodesignOutput: adhocInfo), "Empty/failed current codesign output must fail closed")
+    assert(!UpdateManager.isSigningIdentityCompatible(currentCodesignOutput: "error: code object is not signed at all", candidateCodesignOutput: devTeamA), "Unparseable current codesign output must fail closed")
+    assert(!UpdateManager.isSigningIdentityCompatible(currentCodesignOutput: adhocInfo, candidateCodesignOutput: ""), "Empty candidate codesign output must fail closed")
+
+    // Security rejections must NEVER open browser fallback (Critical #1)
+    assert(!UpdateManager.shouldOpenBrowserFallback(for: UpdateError.untrustedRedirect(host: "evil.example.com")))
+    assert(!UpdateManager.shouldOpenBrowserFallback(for: UpdateError.invalidBundle))
+    assert(!UpdateManager.shouldOpenBrowserFallback(for: UpdateError.signatureVerificationFailed))
+    assert(!UpdateManager.shouldOpenBrowserFallback(for: UpdateError.missingEntitlement))
+    assert(!UpdateManager.shouldOpenBrowserFallback(for: UpdateError.signingIdentityMismatch))
+    assert(UpdateManager.shouldOpenBrowserFallback(for: UpdateError.downloadFailed(statusCode: 503)))
+    assert(UpdateManager.shouldOpenBrowserFallback(for: UpdateError.unwritableDestination(path: "/Applications")))
 
     print("  ✅ Passed testUpdateVersionAndURLValidation")
 }

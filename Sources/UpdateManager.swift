@@ -32,6 +32,60 @@ struct GitHubRelease: Codable {
     let assets: [GitHubAsset]?
 }
 
+/// Typed errors for `UpdateManager`'s in-app update pipeline so security/integrity rejections
+/// are strictly distinguished from operational/network failures and never auto-open a rejected URL.
+enum UpdateError: LocalizedError, Equatable, Sendable {
+    case downloadFailed(statusCode: Int)
+    case extractionFailed
+    case missingAppBundle
+    case invalidBundle
+    case untrustedRedirect(host: String?)
+    case signatureVerificationFailed
+    case unwritableDestination(path: String)
+    case versionMismatch(extracted: String?, expected: String)
+    case missingEntitlement
+    case signingIdentityMismatch
+
+    /// `true` when the update was blocked due to a security or integrity gate.
+    /// Security rejections must NEVER open the download URL in a browser.
+    var isSecurityRejection: Bool {
+        switch self {
+        case .invalidBundle, .untrustedRedirect, .signatureVerificationFailed, .missingEntitlement, .signingIdentityMismatch:
+            return true
+        case .downloadFailed, .extractionFailed, .missingAppBundle, .unwritableDestination, .versionMismatch:
+            return false
+        }
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .downloadFailed(let statusCode):
+            return "Failed to download update package (HTTP status \(statusCode)). Please ensure a release asset is published on GitHub."
+        case .extractionFailed:
+            return "Failed to extract update package."
+        case .missingAppBundle:
+            return "No .app bundle found inside update package."
+        case .invalidBundle:
+            return "Extracted update bundle is invalid or corrupted."
+        case .untrustedRedirect(let host):
+            if let host = host {
+                return "Update download attempted to redirect to an untrusted host (\(host))."
+            }
+            return "Update download redirected to an untrusted host."
+        case .signatureVerificationFailed:
+            return "Downloaded update failed code signature verification."
+        case .unwritableDestination(let path):
+            return "Cannot write to \(path). Please update manually or move MySound.app to ~/Applications."
+        case .versionMismatch(let extracted, let expected):
+            return "Downloaded package version (\(extracted ?? "unknown")) does not match expected update (\(expected)). The GitHub release may still be publishing — please try again shortly."
+        case .missingEntitlement:
+            return "Downloaded update is missing required system-audio-capture entitlements."
+        case .signingIdentityMismatch:
+            return "Downloaded update was not signed by the same developer identity as the installed app."
+        }
+    }
+}
+
 // MARK: - Update Manager
 
 /// `UpdateManager` manages automated update checking, downloading, extracting,
@@ -55,6 +109,9 @@ class UpdateManager: ObservableObject {
     
     /// Secondary fallback endpoint: official GitHub REST API for latest release.
     private let githubApiURL = URL(string: "https://api.github.com/repos/xuanmn/MySound/releases/latest")!
+
+    /// Human-readable GitHub Releases page opened on operational fallback (never auto-downloading a rejected `.zip`).
+    nonisolated static let githubReleasesPageURL = URL(string: "https://github.com/xuanmn/MySound/releases")!
     
     /// Single shared ephemeral URLSession.
     ///
@@ -159,9 +216,12 @@ class UpdateManager: ObservableObject {
         }
     }
 
-    /// Validates that an update download or fallback browser URL uses HTTPS on a trusted GitHub host
-    /// for this repository, rejecting userinfo, non-443 ports, and raw or percent-encoded path traversal.
-    nonisolated static func isTrustedUpdateURL(_ url: URL) -> Bool {
+    /// Validates that an update URL uses HTTPS on a trusted GitHub host for this repository,
+    /// rejecting userinfo, non-443 ports, and raw or percent-encoded path traversal.
+    /// - Parameter allowRedirectCDNHosts: Set to `true` ONLY when validating HTTP redirect targets
+    ///   (GitHub release asset CDN hosts `objects.githubusercontent.com` and `release-assets.githubusercontent.com`).
+    ///   Initial metadata URLs must originate from `github.com/xuanmn/MySound/...` or `raw.githubusercontent.com/xuanmn/MySound/...`.
+    nonisolated static func isTrustedUpdateURL(_ url: URL, allowRedirectCDNHosts: Bool = false) -> Bool {
         guard url.scheme?.lowercased() == "https",
               url.user == nil,
               url.password == nil,
@@ -181,10 +241,38 @@ class UpdateManager: ObservableObject {
         case "github.com", "raw.githubusercontent.com":
             return normalizedPath.hasPrefix("/xuanmn/mysound/")
         case "objects.githubusercontent.com", "release-assets.githubusercontent.com":
-            return true
+            return allowRedirectCDNHosts
         default:
             return false
         }
+    }
+
+    /// Parses XML entitlements output from `codesign -d --entitlements - --xml` and verifies that
+    /// `com.apple.security.system-audio-capture` is explicitly set to boolean `true`.
+    nonisolated static func hasSystemAudioCaptureEntitlement(inXML xml: String) -> Bool {
+        let trimmed: Substring
+        if let xmlStart = xml.range(of: "<?xml") {
+            trimmed = xml[xmlStart.lowerBound...]
+        } else if let plistStart = xml.range(of: "<plist") {
+            trimmed = xml[plistStart.lowerBound...]
+        } else {
+            return false
+        }
+        guard let data = String(trimmed).data(using: .utf8),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let value = plist["com.apple.security.system-audio-capture"] as? Bool else {
+            return false
+        }
+        return value
+    }
+
+    /// Determines whether an update failure should open the human-readable GitHub Releases page in a browser.
+    /// Security/integrity rejections MUST return `false` so rejected artifacts are never handed to the user.
+    nonisolated static func shouldOpenBrowserFallback(for error: Error) -> Bool {
+        if let updateError = error as? UpdateError {
+            return !updateError.isSecurityRejection
+        }
+        return true
     }
 
     private struct ParsedSemVer {
@@ -342,22 +430,32 @@ class UpdateManager: ObservableObject {
         return nil
     }
 
-    /// Enforces signing-identity continuity: if the currently running app is signed with a non-adhoc
-    /// Developer ID (non-empty `TeamIdentifier`), the downloaded update MUST also be non-adhoc and signed
-    /// by the exact same `TeamIdentifier`. Ad-hoc builds accept either ad-hoc or Developer ID updates.
+    /// Enforces signing-identity continuity (failing closed on empty/unparseable `codesign -dv` output):
+    /// - If the currently running app is signed with a non-adhoc Developer ID (`TeamIdentifier`),
+    ///   the downloaded update MUST also be non-adhoc and signed by the exact same `TeamIdentifier`.
+    /// - If the currently running app is explicitly recognized as `Signature=adhoc`, either ad-hoc or
+    ///   Developer ID updates are accepted.
+    /// - If the current bundle's signature metadata cannot be parsed as either ad-hoc or Developer ID,
+    ///   fail closed (`false`).
     nonisolated static func isSigningIdentityCompatible(
         currentCodesignOutput: String,
         candidateCodesignOutput: String
     ) -> Bool {
         let currentIsAdhoc = currentCodesignOutput.contains("Signature=adhoc")
-        guard !currentIsAdhoc, let currentTeam = parseTeamIdentifier(fromCodesignOutput: currentCodesignOutput) else {
-            return true
+        let currentTeam = parseTeamIdentifier(fromCodesignOutput: currentCodesignOutput)
+        let candidateIsAdhoc = candidateCodesignOutput.contains("Signature=adhoc")
+        let candidateTeam = parseTeamIdentifier(fromCodesignOutput: candidateCodesignOutput)
+
+        if currentIsAdhoc && currentTeam == nil {
+            return candidateIsAdhoc || candidateTeam != nil
         }
-        guard !candidateCodesignOutput.contains("Signature=adhoc"),
-              let candidateTeam = parseTeamIdentifier(fromCodesignOutput: candidateCodesignOutput) else {
+        guard !currentIsAdhoc, let requiredTeam = currentTeam else {
             return false
         }
-        return candidateTeam == currentTeam
+        guard !candidateIsAdhoc, let actualTeam = candidateTeam else {
+            return false
+        }
+        return actualTeam == requiredTeam
     }
 
     /// Runs an external tool asynchronously off both `@MainActor` and the Swift cooperative pool,
@@ -463,13 +561,13 @@ class UpdateManager: ObservableObject {
                 stagedZipURL = tempFileURL
 
                 if let blockedURL = taskDelegate.blockedRedirectURL {
-                    throw NSError(domain: "UpdateError", code: 5, userInfo: [NSLocalizedDescriptionKey: "Update download attempted to redirect to an untrusted host (\(blockedURL.host ?? "unknown"))."])
+                    throw UpdateError.untrustedRedirect(host: blockedURL.host)
                 }
                 guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
-                    throw NSError(domain: "UpdateError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to download update package (HTTP status \((response as? HTTPURLResponse)?.statusCode ?? 0)). Please ensure a release asset is published on GitHub."])
+                    throw UpdateError.downloadFailed(statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0)
                 }
-                if let finalURL = response.url, !Self.isTrustedUpdateURL(finalURL) {
-                    throw NSError(domain: "UpdateError", code: 5, userInfo: [NSLocalizedDescriptionKey: "Update download redirected to an untrusted host."])
+                if let finalURL = response.url, !Self.isTrustedUpdateURL(finalURL, allowRedirectCDNHosts: true) {
+                    throw UpdateError.untrustedRedirect(host: finalURL.host)
                 }
                 
                 // Move downloaded temp file to a known temporary location
@@ -495,7 +593,7 @@ class UpdateManager: ObservableObject {
                     arguments: ["-x", "-k", tempZipURL.path, tempExtractDir.path]
                 )
                 guard dittoStatus == 0 else {
-                    throw NSError(domain: "UpdateError", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to extract update package."])
+                    throw UpdateError.extractionFailed
                 }
                 
                 // Step 3: Validate the extracted .app bundle identity, version, code signature,
@@ -503,14 +601,14 @@ class UpdateManager: ObservableObject {
                 let fileManager = FileManager.default
                 let contents = try fileManager.contentsOfDirectory(atPath: tempExtractDir.path)
                 guard let appName = contents.first(where: { $0.hasSuffix(".app") }) else {
-                    throw NSError(domain: "UpdateError", code: 3, userInfo: [NSLocalizedDescriptionKey: "No .app bundle found inside update package."])
+                    throw UpdateError.missingAppBundle
                 }
                 
                 let newAppPath = tempExtractDir.appendingPathComponent(appName).path
                 guard let extractedBundle = Bundle(path: newAppPath),
                       extractedBundle.executablePath != nil,
                       (Bundle.main.bundleIdentifier == nil || extractedBundle.bundleIdentifier == Bundle.main.bundleIdentifier) else {
-                    throw NSError(domain: "UpdateError", code: 4, userInfo: [NSLocalizedDescriptionKey: "Extracted update bundle is invalid or corrupted."])
+                    throw UpdateError.invalidBundle
                 }
 
                 let extractedVersion = extractedBundle.infoDictionary?["CFBundleShortVersionString"] as? String
@@ -519,7 +617,10 @@ class UpdateManager: ObservableObject {
                     currentVersion: currentVersion,
                     expectedVersion: expectedVersion
                 ) else {
-                    throw NSError(domain: "UpdateError", code: 8, userInfo: [NSLocalizedDescriptionKey: "Downloaded package version (\(extractedVersion ?? "unknown")) does not match expected update (\(expectedVersion ?? "newer than \(currentVersion)")). The GitHub release may still be publishing — please try again shortly."])
+                    throw UpdateError.versionMismatch(
+                        extracted: extractedVersion,
+                        expected: expectedVersion ?? "newer than \(currentVersion)"
+                    )
                 }
 
                 await MainActor.run {
@@ -530,7 +631,7 @@ class UpdateManager: ObservableObject {
                     arguments: ["--verify", "--deep", "--strict", newAppPath]
                 )
                 guard verifyStatus == 0 else {
-                    throw NSError(domain: "UpdateError", code: 6, userInfo: [NSLocalizedDescriptionKey: "Downloaded update failed code signature verification."])
+                    throw UpdateError.signatureVerificationFailed
                 }
 
                 let entCheck = try await Self.runProcessCapture(
@@ -538,8 +639,8 @@ class UpdateManager: ObservableObject {
                     arguments: ["-d", "--entitlements", "-", "--xml", newAppPath]
                 )
                 guard entCheck.status == 0,
-                      entCheck.stdout.contains("com.apple.security.system-audio-capture") else {
-                    throw NSError(domain: "UpdateError", code: 9, userInfo: [NSLocalizedDescriptionKey: "Downloaded update is missing required system-audio-capture entitlements."])
+                      Self.hasSystemAudioCaptureEntitlement(inXML: entCheck.stdout) else {
+                    throw UpdateError.missingEntitlement
                 }
 
                 let currentSignInfo = try await Self.runProcessCapture(
@@ -550,12 +651,13 @@ class UpdateManager: ObservableObject {
                     executablePath: "/usr/bin/codesign",
                     arguments: ["-dv", newAppPath]
                 )
-                guard candidateSignInfo.status == 0,
+                guard currentSignInfo.status == 0,
+                      candidateSignInfo.status == 0,
                       Self.isSigningIdentityCompatible(
                           currentCodesignOutput: currentSignInfo.stderr + currentSignInfo.stdout,
                           candidateCodesignOutput: candidateSignInfo.stderr + candidateSignInfo.stdout
                       ) else {
-                    throw NSError(domain: "UpdateError", code: 10, userInfo: [NSLocalizedDescriptionKey: "Downloaded update was not signed by the same developer identity as the installed app."])
+                    throw UpdateError.signingIdentityMismatch
                 }
 
                 // Step 4: Resolve target installation path (handling mounted DMG volumes & Gatekeeper App Translocation)
@@ -576,7 +678,7 @@ class UpdateManager: ObservableObject {
 
                 let targetParentDir = (currentAppPath as NSString).deletingLastPathComponent
                 guard fileManager.isWritableFile(atPath: targetParentDir) else {
-                    throw NSError(domain: "UpdateError", code: 7, userInfo: [NSLocalizedDescriptionKey: "Cannot write to \(targetParentDir). Please update manually or move MySound.app to ~/Applications."])
+                    throw UpdateError.unwritableDestination(path: targetParentDir)
                 }
                 
                 let pid = ProcessInfo.processInfo.processIdentifier
@@ -612,7 +714,7 @@ class UpdateManager: ObservableObject {
                         CS_INFO=$(codesign -dv \(shellEscape(currentAppPath)) 2>&1 || true)
                         if grep -q "Signature=adhoc" <<< "$CS_INFO"; then
                             codesign -d --entitlements - --xml \(shellEscape(currentAppPath)) > \(shellEscape(entitlementsTmpPath)) 2>/dev/null || true
-                            if [ -s \(shellEscape(entitlementsTmpPath)) ] && grep -q "com.apple.security.system-audio-capture" \(shellEscape(entitlementsTmpPath)); then
+                            if [ -s \(shellEscape(entitlementsTmpPath)) ] && [ "$(plutil -extract 'com\\.apple\\.security\\.system-audio-capture' raw \(shellEscape(entitlementsTmpPath)) 2>/dev/null || true)" = "true" ]; then
                                 codesign --force --deep --sign - --entitlements \(shellEscape(entitlementsTmpPath)) \(shellEscape(currentAppPath)) 2>/dev/null || true
                             fi
                         fi
@@ -645,13 +747,17 @@ class UpdateManager: ObservableObject {
                 if let zipFile = stagedZipURL {
                     try? FileManager.default.removeItem(at: zipFile)
                 }
-                // If automatic update fails, alert user and offer browser download fallback (trusted HTTPS only)
+                // Security/integrity rejections NEVER auto-open any URL; operational failures open
+                // the human-readable GitHub Releases page rather than auto-downloading a `.zip`.
+                let allowBrowserFallback = Self.shouldOpenBrowserFallback(for: error)
                 await MainActor.run {
                     self.isDownloading = false
                     self.updateStatus = nil
-                    self.showErrorAlert(error: "Automatic update failed: \(error.localizedDescription)\n\nOpening download link in browser instead.")
-                    if let url = self.updateURL, Self.isTrustedUpdateURL(url) {
-                        NSWorkspace.shared.open(url)
+                    if allowBrowserFallback {
+                        self.showErrorAlert(error: "Automatic update failed: \(error.localizedDescription)\n\nOpening the GitHub Releases page in your browser instead.")
+                        NSWorkspace.shared.open(Self.githubReleasesPageURL)
+                    } else {
+                        self.showErrorAlert(error: "Update blocked for security: \(error.localizedDescription)")
                     }
                 }
             }
@@ -747,7 +853,7 @@ final class DownloadTaskDelegate: NSObject, URLSessionTaskDelegate, @unchecked S
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        if let targetURL = request.url, UpdateManager.isTrustedUpdateURL(targetURL) {
+        if let targetURL = request.url, UpdateManager.isTrustedUpdateURL(targetURL, allowRedirectCDNHosts: true) {
             completionHandler(request)
         } else {
             lock.withLock { $0.blockedRedirectURL = request.url }

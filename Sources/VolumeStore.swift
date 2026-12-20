@@ -55,6 +55,15 @@ final class VolumeStore: @unchecked Sendable {
         self.lock = OSAllocatedUnfairLock(initialState: initialState)
     }
 
+    /// Returns `true` if any in-memory or persisted application volume is below unity (`< 0.999`).
+    /// Allows high-frequency HAL `'piro'` listeners to skip workspace scans when all apps are at 100%.
+    var hasNonUnityEntries: Bool {
+        lock.withLock { state in
+            state.volumes.values.contains(where: { $0 < 0.999 })
+                || state.persistentVolumes.values.contains(where: { $0 < 0.999 })
+        }
+    }
+
     /// Retrieves the volume for a given PID. Defaults to 1.0 (100%) if not explicitly set.
     func get(_ pid: pid_t) -> Float {
         lock.withLock { $0.volumes[pid] ?? 1.0 }
